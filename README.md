@@ -34,14 +34,17 @@
 # 1) 依赖（已有 venv 可跳过）
 python -m pip install -r requirements.txt
 
-# 2) 启动（默认 http://127.0.0.1:8000 ）
+# 2) 预训练权重（有网时平台会自动下载；受限网络建议先手动取一次）
+python fetch_weights.py yolo11n.pt
+
+# 3) 启动（默认 http://127.0.0.1:8000 ）
 python run.py
 #    Windows 也可直接双击 start.bat（自动开浏览器）
 
-# 3) 可选：生成 24 张合成图片并导入，用于体验完整链路
+# 4) 可选：生成 24 张合成图片并导入，用于体验完整链路
 python seed_demo.py --count 24
 
-# 4) 可选：端到端冒烟测试（含 1 epoch 训练）
+# 5) 可选：端到端冒烟测试（含 1 epoch 训练）
 python tests/smoke_test.py --epochs 1 --imgsz 320
 ```
 
@@ -53,9 +56,13 @@ python tests/smoke_test.py --epochs 1 --imgsz 320
 | `YOLO_PLATFORM_PORT` | `8000` | 端口 |
 | `YOLO_PLATFORM_DATA_DIR` | `./data` | 数据目录（可指向大容量盘） |
 
-> 国内网络下 `*.pt` 预训练权重可能下载失败（GitHub 被墙/证书问题）。
-> 解决：把权重文件放到项目根的 `weights/` 目录，平台会优先使用本地同名权重；
-> 或直接用 `yolo11n.yaml` 冷启动训练（完全离线）。
+> **预训练权重（重要）**：`yolo11n.pt` 首次使用需要从 GitHub Releases 下载。若网络受限
+> （典型报错 `Download failure ... SSLCertVerificationError: unable to get local issuer certificate`），
+> 有三个办法：① `python fetch_weights.py yolo11n.pt`（自动试官方源与镜像）；
+> ② 在有网机器下好 `.pt` 拷进 `weights/` 目录（平台优先使用本地文件）；
+> ③ 训练时选 `yolo11n.yaml` 从零训练，完全离线。
+> 平台在**提交训练时**就会校验/尝试下载权重，失败立刻返回可操作的错误，不会跑到一半才挂。
+> 详见 [`weights/README.md`](weights/README.md)。
 
 ---
 
@@ -65,6 +72,7 @@ python tests/smoke_test.py --epochs 1 --imgsz 320
 yolo训练工作台/
 ├── run.py                        # 启动入口（uvicorn）
 ├── predict.py                    # 推理 CLI：图片/文件夹/视频/摄像头/RTSP + 测速
+├── fetch_weights.py              # 预训练权重下载（官方源 + 镜像回退，--list 查看本地）
 ├── seed_demo.py                  # 合成数据生成 + 一键导入
 ├── requirements.txt
 ├── config/
@@ -87,6 +95,7 @@ yolo训练工作台/
 │   │   ├── train_service.py      # 任务生命周期 + 监控线程
 │   │   ├── inference_service.py  # best.pt 推理 + 与 GT 对比
 │   │   ├── run_service.py        # 模型运行：批量图片/上传/视频 + 结果落盘
+│   │   ├── weights_service.py    # 权重获取与预检（本地 → 官方源 → 镜像，404 快速失败）
 │   │   └── export_service.py     # YOLO / COCO 导出
 │   └── workers/
 │       └── train_worker.py       # 独立训练子进程
@@ -95,7 +104,7 @@ yolo训练工作台/
 │   └── static/{style.css, api.js, charts.js, annotate.js, app.js}
 ├── tests/
 │   └── smoke_test.py             # 全链路冒烟测试
-├── weights/                      # 手动放置的预训练权重（可选）
+├── weights/                      # 预训练权重目录（*.pt 不入库，见 weights/README.md）
 └── data/                         # 运行期数据（可整体备份/迁移）
 ```
 
@@ -380,8 +389,7 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 
 | 参数 | 说明 |
 |------|------|
-| `--model/-m` | 权重路径，或 `job:<id>` 复用平台训练结果 |
-| `--source/-s` | 图片 / 文件夹 / 视频 / `0`(摄像头) / `rtsp://…` |
+| `--model/-m` | 权重路径，或 `job:<id>` 复用平台训练结果 || `--source/-s` | 图片 / 文件夹 / 视频 / `0`(摄像头) / `rtsp://…` |
 | `--conf` `--iou` `--imgsz` `--device` | 推理参数（device: auto/cpu/0） |
 | `--classes person,helmet` | 只保留指定类别 |
 | `--stride` `--max-frames` | 视频跳帧与帧数上限 |
@@ -467,6 +475,7 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 |------|------|------|
 | 训练报 `val 为空` | 只划分了 train 或 val 比例为 0 | 重新划分，val ≥ 0.1 |
 | 训练 500 / 无 best.pt | `*.pt` 权重下载失败（网络） | 权重放 `weights/`，或用 `.yaml` 冷启动 |
+| 报 `Download failure for .../yolo11n.pt` | 本机连不上 GitHub Releases（证书拦截/墙） | `python fetch_weights.py yolo11n.pt`；或把 `.pt` 拷进 `weights/`；或改用 `yolo11n.yaml` |
 | mAP 恒为 0 | 1 epoch 冷启动 / 类别无标注样本 | 增加 epoch；确认每类都有标注（概览页「空类别」提示） |
 | 标签未生效 | 改了标注但没重新训练 | 每次 `launch_job` 都会重建 `yolo/`，确认任务已重启 |
 | 标注框错位 | 图片被 EXIF 旋转过 | 导入时已 `exif_transpose` 纠正，勿用未经平台的图片替换源文件 |

@@ -954,7 +954,7 @@ async function renderTrain(view) {
     h('h3', { text: '训练配置' }),
     h('div', { class: 'hint', text: '参数会随任务一起存档，可在任务详情里复查与复用。' }),
     h('div', { class: 'grid c2' }, [
-      field('基础模型', modelSel, 'yolo11n/s/m 体积递增；.yaml 为随机初始化（离线可用）'),
+      field('基础模型', modelSel, `yolo11n/s/m 体积递增；.pt 首次会自动下载到 weights/（失败时可用 .yaml 冷启动）`),
       field('设备', deviceSel, device.cuda_available ? `检测到 ${device.gpu}` : '当前 torch 为 CPU 版'),
       field('epochs', num('epochs', dp.epochs, 1, 1000)),
       field('imgsz', num('imgsz', dp.imgsz, 64, 2048, 32)),
@@ -1102,6 +1102,13 @@ async function renderJobDetail() {
     head,
     job.status === 'running' ? h('div', { class: 'progress', style: { marginBottom: '10px' } }, [h('i', { style: { width: `${Math.round((job.progress || 0) * 100)}%` } })]) : null,
     job.error ? h('div', { class: 'badge danger mb12', text: job.error.split('\n')[0] }) : null,
+    job.error && /Download failure|权重/i.test(job.error)
+      ? h('div', { class: 'card', style: { background: 'var(--warn-soft)', borderColor: '#f0dcb8', padding: '10px 12px', marginBottom: '10px' } }, [
+          h('div', { class: 'small', html: '<b>缺少预训练权重（不是代码问题）</b>' }),
+          h('div', { class: 'small', style: { color: 'var(--text-2)', marginTop: '4px' },
+            text: '把 yolo11n.pt 放进 weights/ 目录即可（可在有网机器下好再拷过来），或在本机运行 python fetch_weights.py，然后点「重新训练」。完全没有外网时，改用 yolo11n.yaml 从零训练。' }),
+        ])
+      : null,
     tabBar,
     body,
   ]));

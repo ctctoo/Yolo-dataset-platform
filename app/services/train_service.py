@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 
 from app import db
-from app.services import dataset_service, split_service
+from app.services import dataset_service, split_service, weights_service
 from app.utils import is_pid_alive, job_dir
 from config import settings
 
@@ -95,6 +95,9 @@ def create_job(dataset_id: int, name: str | None, params: dict, auto_start: bool
         raise KeyError("数据集不存在")
 
     model = resolve_model(params.get("model", settings.DEFAULT_TRAIN_PARAMS["model"]))
+    # 提交时就把权重准备好：本地 → 官方源 → 镜像；拿不到立刻报错，
+    # 避免"任务已启动、30 秒后子进程死在下载"的糟糕体验。
+    model = weights_service.ensure(model)
 
     params = {**settings.DEFAULT_TRAIN_PARAMS, **params}
     params["model"] = model
@@ -133,6 +136,17 @@ def launch_job(job_id: int) -> dict:
 
     params = _params_of(job)
     ds_id = job["dataset_id"]
+
+    # 重试时也重新确认权重（工程目录可能被搬走，weights/ 可能被清空）
+    try:
+        params["model"] = weights_service.ensure(params.get("model", ""))
+    except ValueError as exc:
+        db.update(
+            "UPDATE jobs SET status='failed', error=?, finished_at=? WHERE id=?",
+            (str(exc), db.now_iso(), job_id),
+        )
+        raise
+    (job_dir(job_id) / "params.json").write_text(db.dumps(params), encoding="utf-8")
 
     # 1) 物化 YOLO 目录（标注可能已变更，训练前重建一次，保证数据最新）
     layout = split_service.build_yolo_layout(ds_id, require_val=True)
