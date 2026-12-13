@@ -4,6 +4,8 @@ uvicorn>=0.27
 python-multipart>=0.0.9
 
 # 视觉 / 训练依赖（平台的核心能力来源）
+# GPU 加速（可选）：pip install --index-url https://download.pytorch.org/whl/cu128 torch torchvision
+# 装完跑 python check_env.py 确认 CUDA 可用
 ultralytics>=8.2.0
 torch>=2.0.0
 torchvision>=0.15.0

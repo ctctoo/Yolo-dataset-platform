@@ -241,41 +241,56 @@ def run_dataset_images(
 
     name, out = new_run_dir(job_id, "images")
     params = {"conf": conf, "iou": iou, "imgsz": imgsz, "split": split, "limit": limit}
-    records: list[dict] = []
     load_ms = inference_service.warmup(model_path)
 
-    for r in rows:
-        src = images_dir(ds_id) / r["filename"]
-        if not src.exists():
-            continue
+    # 只保留真实存在的图片，保持 rows 与 paths 一一对应
+    targets = [(r, images_dir(ds_id) / r["filename"]) for r in rows]
+    targets = [(r, p) for r, p in targets if p.exists()]
+    paths = [p for _r, p in targets]
+
+    # 一次提交整批：ultralytics 内部拼 batch，GPU/CPU 都能吃到吞吐
+    batch = 16 if len(paths) >= 16 else max(1, len(paths))
+    try:
+        preds = inference_service.predict_many(
+            model_path, paths, conf=conf, iou=iou, imgsz=imgsz,
+            out_dir=out / "images", batch=batch,
+        )
+    except Exception:  # noqa: BLE001  批量失败时退回逐张，保证不整批丢结果
+        preds = [
+            inference_service.predict(job_id, model_path, p, conf=conf, iou=iou,
+                                      imgsz=imgsz, out_dir=out / "images")
+            for p in paths
+        ]
+
+    classes = {c["id"]: c["name"] for c in db.query_all(
+        "SELECT id, name FROM classes WHERE dataset_id = ?", (ds_id,))}
+    records: list[dict] = []
+    for (r, _src), pred in zip(targets, preds):
         gt = db.query_all(
             "SELECT class_id, xc, yc, w, h FROM annotations WHERE image_id = ?", (r["id"],)
         )
-        try:
-            res = inference_service.predict(
-                job_id, model_path, src, conf=conf, iou=iou, imgsz=imgsz,
-                dataset_id=ds_id, gt_boxes=gt, out_dir=out / "images",
-            )
-        except Exception as exc:  # noqa: BLE001  单张失败不影响整批
-            records.append({
-                "id": r["id"], "filename": r["filename"], "count": 0,
-                "detections": [], "elapsed_ms": 0, "error": str(exc), "preview_url": None,
-            })
-            continue
-        records.append({
+        rec = {
             "id": r["id"],
             "filename": r["filename"],
             "width": r["width"],
             "height": r["height"],
-            "count": res["count"],
-            "detections": res["detections"],
-            "elapsed_ms": res["elapsed_ms"],
-            "preview_url": res["preview_url"],
-            "compare": res.get("compare"),
-        })
+            "count": pred["count"],
+            "detections": pred["detections"],
+            "elapsed_ms": pred["elapsed_ms"],
+            "preview_url": pred["preview_url"],
+        }
+        gt_named = [
+            {"class_name": classes.get(g["class_id"], "?"), "xc": g["xc"], "yc": g["yc"],
+             "w": g["w"], "h": g["h"]}
+            for g in gt
+        ]
+        if gt_named:
+            rec["compare"] = inference_service.compare_with_gt(pred["detections"], gt_named)
+        records.append(rec)
 
     summary = _summarize(records)
     summary["model_load_ms"] = load_ms
+    summary["batch_size"] = batch
     if any(rec.get("compare") for rec in records):
         tp = sum(rec["compare"]["tp"] for rec in records if rec.get("compare"))
         fp = sum(rec["compare"]["fp"] for rec in records if rec.get("compare"))
@@ -300,6 +315,7 @@ def run_dataset_images(
     }
 
 
+
 # ------------------------------------------------------------------ 入口 2：上传图片
 def run_uploads(
     job_id: int,
@@ -316,9 +332,10 @@ def run_uploads(
 
     name, out = new_run_dir(job_id, "upload")
     params = {"conf": conf, "iou": iou, "imgsz": imgsz}
-    records: list[dict] = []
     load_ms = inference_service.warmup(model_path)
 
+    records: list[dict] = []
+    targets: list[tuple[str, Path]] = []
     for fname, raw in files:
         try:
             data, _w, _h, ext = normalize_image(raw)
@@ -330,24 +347,33 @@ def run_uploads(
         (out / "uploads").mkdir(parents=True, exist_ok=True)
         target = out / "uploads" / safe
         target.write_bytes(data)
-        try:
-            res = inference_service.predict(
-                job_id, model_path, target, conf=conf, iou=iou, imgsz=imgsz, out_dir=out / "images"
-            )
-        except Exception as exc:  # noqa: BLE001
-            records.append({"filename": fname, "count": 0, "detections": [],
-                            "elapsed_ms": 0, "error": str(exc)})
-            continue
+        targets.append((fname, target))
+
+    batch = 16 if len(targets) >= 16 else max(1, len(targets))
+    try:
+        preds = inference_service.predict_many(
+            model_path, [t for _f, t in targets], conf=conf, iou=iou, imgsz=imgsz,
+            out_dir=out / "images", batch=batch,
+        )
+    except Exception:  # noqa: BLE001
+        preds = [
+            inference_service.predict(job_id, model_path, t, conf=conf, iou=iou,
+                                      imgsz=imgsz, out_dir=out / "images")
+            for _f, t in targets
+        ]
+
+    for (fname, _t), pred in zip(targets, preds):
         records.append({
             "filename": fname,
-            "count": res["count"],
-            "detections": res["detections"],
-            "elapsed_ms": res["elapsed_ms"],
-            "preview_url": res["preview_url"],
+            "count": pred["count"],
+            "detections": pred["detections"],
+            "elapsed_ms": pred["elapsed_ms"],
+            "preview_url": pred["preview_url"],
         })
 
     summary = _summarize(records)
     summary["model_load_ms"] = load_ms
+    summary["batch_size"] = batch
     _write_outputs(out, records, summary, params)
     run_id = _insert_run(job_id, "upload", f"上传 {len(files)} 张", params, out, summary)
     return {
@@ -358,6 +384,7 @@ def run_uploads(
         "items": records,
         "download_url": f"/api/runs/{run_id}/download",
     }
+
 
 
 # ------------------------------------------------------------------ 入口 3：视频

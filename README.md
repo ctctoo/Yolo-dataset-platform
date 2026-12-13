@@ -34,17 +34,22 @@
 # 1) 依赖（已有 venv 可跳过）
 python -m pip install -r requirements.txt
 
-# 2) 预训练权重（有网时平台会自动下载；受限网络建议先手动取一次）
+# 2) 可选：GPU 加速（有 NVIDIA 显卡时，约 2GB 下载；CPU 训练可跳过）
+python -m pip install --index-url https://download.pytorch.org/whl/cu128 torch torchvision
+#    国内网络可加：--extra-index-url https://mirrors.aliyun.com/pypi/simple/
+python check_env.py            # 自检：CUDA 是否可用 + CPU/GPU 实测 FPS
+
+# 3) 预训练权重（有网时平台会自动下载；受限网络建议先手动取一次）
 python fetch_weights.py yolo11n.pt
 
-# 3) 启动（默认 http://127.0.0.1:8000 ）
+# 4) 启动（默认 http://127.0.0.1:8000 ）
 python run.py
 #    Windows 也可直接双击 start.bat（自动开浏览器）
 
-# 4) 可选：生成 24 张合成图片并导入，用于体验完整链路
+# 5) 可选：生成 24 张合成图片并导入，用于体验完整链路
 python seed_demo.py --count 24
 
-# 5) 可选：端到端冒烟测试（含 1 epoch 训练）
+# 6) 可选：端到端冒烟测试（含 1 epoch 训练）
 python tests/smoke_test.py --epochs 1 --imgsz 320
 ```
 
@@ -73,6 +78,7 @@ yolo训练工作台/
 ├── run.py                        # 启动入口（uvicorn）
 ├── predict.py                    # 推理 CLI：图片/文件夹/视频/摄像头/RTSP + 测速
 ├── fetch_weights.py              # 预训练权重下载（官方源 + 镜像回退，--list 查看本地）
+├── check_env.py                  # 环境自检：CUDA/驱动/依赖 + CPU vs GPU 实测 FPS
 ├── seed_demo.py                  # 合成数据生成 + 一键导入
 ├── requirements.txt
 ├── config/
@@ -413,33 +419,51 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 
 > 单次上限：图片 200 张、视频 300MB / 1200 帧。更大规模或需要摄像头流，请用 `predict.py`。
 
-### 8.3 实测运行性能（CPU，imgsz=320）
+### 8.3 实测运行性能（imgsz=320）
 
-| 场景 | 结果 |
-|------|------|
-| 平台批量 20 张 | 20–43 ms/张（23–50 FPS，随 CPU 负载波动），TP 37 / FP 0 / FN 1 |
-| 上传 2 张 | 23 ms/张 |
-| 视频 90 帧（解码+推理+编码） | ≈18 ms/帧，约 49 FPS，输出 313 KB mp4 |
-| CLI 30 张（含首次加载 1.5s） | 总 2.13 s；稳态 ≈22 ms/张 |
+| 场景 | CPU | GPU（RTX 4070） |
+|------|-----|------------------|
+| 平台批量 20 张 | 20–43 ms/张（23–50 FPS，随负载波动） | **10.8 ms/张，93 FPS** |
+| 平台批量 40 张 @640 | — | **6.2 ms/张，161 FPS** |
+| 上传 2 张 | 23 ms/张 | ≈9 ms/张 |
+| 视频 90 帧（解码+推理+编码） | ≈18 ms/帧，49 FPS | 受编码器限制，提升有限 |
+| CLI 30 张（含首次加载 1.5s） | 总 2.13 s，稳态 ≈22 ms/张 | 首次加载更久（CUDA 初始化），稳态由 batch 决定 |
 
-> 同一台机器连续跑视频编码/多进程后，CPU 会降频，单张耗时可能翻倍——这是笔记本功耗墙，不是代码问题。
-> 模型加载（1.5–2.7 s）单独计入 `model_load_ms`，不计入单张耗时，避免统计被第一张拖偏。
-> 想要数量级提升：装 CUDA 版 torch 后 `--device 0`（RTX 4070 同模型可到 2–4 ms/张）。
+> 批量推理走**一次 submit 整批**（`predict_many`），这是 GPU 能吃满的前提；逐张调用会被每帧提交开销吃掉 90% 算力。
+> 模型加载（CPU 1.5–2.7 s / GPU 含 CUDA 初始化 7 s）单独计入 `model_load_ms`，不计入单张耗时。
 
 ---
 
 ## 9. 性能参考（本机实测）
 
-测试机：i7-12800HX / `torch 2.15.0+cpu`（**CPU 版**，RTX 4070 未被 torch 使用）/ ultralytics 8.4.236。
+测试机：i7-12800HX / RTX 4070 Laptop 8GB（sm_89）/ torch 2.14.1+cu130 / ultralytics 8.4.236。
+
+### 9.1 CPU vs GPU（yolo11n 纯网络前向，15 次均值）
+
+| 场景 | CPU | GPU | 加速比 |
+|------|-----|-----|--------|
+| batch 16 @320 | 17.15 ms/张（58 FPS） | **1.49 ms/张（673 FPS）** | **11.5×** |
+| batch 16 @640 | 66.71 ms/张（15 FPS） | **2.25 ms/张（445 FPS）** | **29.6×** |
+| batch 1 @320（单张实时） | 57.6 ms | 21.6 ms | 2.7× |
+| 训练 demo 集 32 图 @320 bs16 | ≈3.9 s/epoch | **≈1.4 s/epoch** | 2.8× |
+| FP16 GEMM 4096³ | — | 7.9 TFLOPS | — |
+| 推理显存峰值 | — | 48 MB / 8188 MB | — |
+
+> **单张为什么只快 2.7 倍**：Windows WDDM 每次 kernel 提交都有固定开销，小模型单帧算力只有几十微秒，
+> 其余全是提交/同步成本。吃满 GPU 要靠**批处理**（平台的批量推理已改成一次 submit 整批）或 TensorRT / CUDA Graph。
+
+### 9.2 平台端到端
 
 | 操作 | 实测 |
 |------|------|
+| 批量推理 20 张 @320（含画框与落盘） | 10.8 ms/张，93 FPS |
+| 批量推理 40 张 @640（含画框与落盘） | 6.2 ms/张，161 FPS |
 | 导入 40 张（校验 + 去重 + 缩略图 + 78 框标签解析） | ≈ 1.5 s |
 | 划分 + 物化 `yolo/`（硬链接 40 图） | < 1 s |
-| 训练 100 epoch @320px，batch 8（32 train / 6 val） | ≈ 14 min（≈ 8.5 s/epoch） |
-| 同一份数据仅训 1 epoch（含建模+验证） | ≈ 40 s |
-| 冷启动（`yolo11n.yaml`，mosaic=0）100 epoch 收敛结果 | **mAP50 = 1.000，mAP50-95 = 0.879** |
-| 单图推理 @320px（CPU） | 首次 1.5 s（含权重加载），热身后 **22 ms/张** |
+| 训练 100 epoch @320px，batch 8（32 train / 6 val，CPU 版 torch） | ≈ 14 min（≈ 8.5 s/epoch） |
+| 冷启动（`yolo11n.yaml`，mosaic=0）100 epoch 收敛 | **mAP50 = 1.000，mAP50-95 = 0.879** |
+| 预训练微调 3 epoch @320 | mAP50-95 = 0.650 |
+| 视频 90 帧（解码+推理+编码，CPU 版 torch） | ≈ 18 ms/帧，49 FPS |
 | 导出 YOLO zip（40 图 80 框） | < 1 s，153 KB |
 
 > 说明：上表是「合成图形」这种极易分的数据，真实业务数据 mAP 会明显更低；
@@ -462,10 +486,10 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 | < 5k 图 | 默认配置即可；`workers=2`（Windows 0），`cache=False` |
 | 5k–50k 图 | `cache=true`（内存/磁盘缓存）；`batch` 按显存调；标注页靠分页 + 缩略图 |
 | > 50k 图 | 用「本地目录导入」避免 HTTP 上传；建议 SSD + `cache=true` |
-| GPU 训练 | 需装 CUDA 版 torch（本机虽检测到 RTX 4070，但 venv 内是 CPU 版 torch，`device=0` 会回落到 CPU） |
+| GPU 训练 | 装 CUDA 版 torch 后 `device=auto` 自动用 GPU；`python check_env.py` 可自检是否真的可用 |
 
-> 若检测到 GPU 但 `torch.cuda.is_available()` 为 False，平台显示「CPU 训练」，
-> 需重装 CUDA 版 torch：`pip install torch --index-url https://download.pytorch.org/whl/cu121`。
+> 若检测到 GPU 但 `torch.cuda.is_available()` 为 False，平台会显示「CPU 训练」：
+> 说明装的是 `+cpu` 构建，按 §2 第 2 步换 CUDA 版，然后 `python check_env.py` 复核。
 
 ---
 
@@ -479,7 +503,9 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 | mAP 恒为 0 | 1 epoch 冷启动 / 类别无标注样本 | 增加 epoch；确认每类都有标注（概览页「空类别」提示） |
 | 标签未生效 | 改了标注但没重新训练 | 每次 `launch_job` 都会重建 `yolo/`，确认任务已重启 |
 | 标注框错位 | 图片被 EXIF 旋转过 | 导入时已 `exif_transpose` 纠正，勿用未经平台的图片替换源文件 |
-| Windows 训练卡住 | DataLoader 多进程 | 平台已强制 `workers=0` |
+| Windows 训练卡住 | DataLoader 多进程 | 平台已强制 `workers=0`（实测 `workers=4` 反而更慢：34.5s → 41.4s） |
+| 装了 CUDA torch 仍显示 CPU | 驱动版本低于 wheel 的 CUDA 要求，或装的是 `+cpu` | `python check_env.py` 看 `编译 CUDA` 与驱动版本；降级到 `cu126` |
+| GPU 单张推理不比 CPU 快多少 | Windows WDDM 每帧提交开销，小模型被通信主导 | 用批量推理（平台已批处理）/ 增大 batch / TensorRT |
 | 中文文件名乱码 | zip 由 Windows 打包（GBK） | 导入时已尝试 `cp437→gbk` 还原 |
 | 磁盘占用翻倍 | 跨盘导致硬链接降级为复制 | 把 `data/` 放到与数据集同盘 |
 
