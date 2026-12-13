@@ -107,6 +107,14 @@ def train_bases(dataset_id: int):
     return train_service.list_train_bases(dataset_id)
 
 
+@router.get("/datasets/{dataset_id}/health")
+def dataset_health(dataset_id: int):
+    """数据体检：类别均衡、目标尺寸、标注质量、划分完整性 + 训练参数建议。"""
+    from app.services import health_service
+
+    return health_service.dataset_health(dataset_id)
+
+
 @router.get("/datasets/{dataset_id}/split")
 def get_split(dataset_id: int):
     return split_service._split_counts(dataset_id)

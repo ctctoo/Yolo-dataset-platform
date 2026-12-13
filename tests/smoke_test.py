@@ -116,6 +116,29 @@ def main() -> int:
     yml = call("GET", f"/api/datasets/{ds_id}/yaml")
     step("生成 data.yaml", lambda: f"names={yml['content'].count(':')} 行, counts={yml['counts']['train']}")
 
+    # 8b) 数据体检：划分完成后不应再有 critical，且必须给出可用的参数建议
+    health = call("GET", f"/api/datasets/{ds_id}/health")
+
+    def check_health():
+        s = health["summary"]
+        if s["image_count"] == 0:
+            raise AssertionError("体检统计图片数为 0")
+        if not (0 <= health["score"] <= 100):
+            raise AssertionError(f"score 越界：{health['score']}")
+        crit = [i["title"] for i in health["issues"] if i["severity"] == "critical"]
+        if s["splits"]["train"] and s["splits"]["val"] and crit:
+            raise AssertionError(f"划分完成后仍有严重问题：{crit}")
+        rec = health["recommendations"]
+        for k in ("imgsz", "epochs", "batch", "mosaic", "lr0", "patience"):
+            if k not in rec:
+                raise AssertionError(f"缺少推荐参数 {k}")
+        if s["box_count"] != health["summary"]["box_count"]:
+            raise AssertionError("统计字段自相矛盾")
+        return (f"{health['score']} 分 / {len(health['issues'])} 项 / "
+                f"推荐 imgsz {rec['imgsz']} · epochs {rec['epochs']} · mosaic {rec['mosaic']}")
+
+    step("数据体检", check_health)
+
     # 9) 创建并等待训练任务
     job = call("POST", "/api/jobs", {
         "dataset_id": ds_id,

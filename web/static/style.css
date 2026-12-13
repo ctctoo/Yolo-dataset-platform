@@ -690,3 +690,74 @@ td .mono, .mono { font-family: var(--mono); font-size: 11.5px; }
   .steps { grid-template-columns: 1fr 1fr; }
   .ds-header .actions { width: 100%; }
 }
+
+/* ---------------------------------------------------------------- 数据体检 */
+.health-body {
+  display: grid;
+  grid-template-columns: 132px 1fr;
+  gap: 16px;
+  align-items: center;
+  margin-top: 4px;
+}
+.health-score {
+  border-radius: var(--r);
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.health-score.good { background: var(--ok-soft); border-color: var(--ok-line); }
+.health-score.fair { background: var(--warn-soft); border-color: var(--warn-line); }
+.health-score.poor { background: var(--danger-soft); border-color: var(--danger-line); }
+.hs-num { font-size: 30px; font-weight: 700; line-height: 1; letter-spacing: -.02em; color: var(--ink); }
+.hs-level { font-size: 11px; color: var(--ink-3); margin-top: 3px; }
+.hs-bar { height: 4px; border-radius: 4px; background: rgba(0,0,0,.07); margin-top: 8px; overflow: hidden; }
+.hs-bar > i { display: block; height: 100%; background: var(--ink-3); border-radius: 4px; }
+.health-score.good .hs-bar > i { background: var(--ok); }
+.health-score.fair .hs-bar > i { background: var(--warn); }
+.health-score.poor .hs-bar > i { background: var(--danger); }
+
+.health-metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.hm { padding: 8px 10px; border-radius: var(--r-sm); background: var(--surface-2); border: 1px solid var(--line); }
+.hm-label { font-size: 10.5px; color: var(--ink-4); }
+.hm-value { font-size: 16px; font-weight: 650; color: var(--ink); margin-top: 2px; }
+.hm-sub { font-size: 10.5px; color: var(--ink-3); margin-top: 1px; }
+
+.health-issues { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; display: flex; flex-direction: column; gap: 6px; }
+.hi { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px; align-items: start; padding: 6px 8px; border-radius: var(--r-sm); }
+.hi:hover { background: var(--surface-2); }
+.hi-dot { width: 7px; height: 7px; border-radius: 50%; margin-top: 5px; background: var(--ink-4); }
+.hi-dot.critical { background: var(--danger); }
+.hi-dot.warning { background: var(--warn); }
+.hi-dot.info { background: var(--accent); }
+.hi-title { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+.hi-detail { font-size: 11.5px; color: var(--ink-3); line-height: 1.55; margin-top: 2px; }
+
+/* 报告弹窗 */
+.health-report { display: flex; flex-direction: column; gap: 14px; max-height: 62vh; overflow: auto; }
+.hr-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.hr-block { border: 1px solid var(--line); border-radius: var(--r); padding: 10px 12px; }
+.hr-title { font-size: 11.5px; font-weight: 650; color: var(--ink-2); margin-bottom: 8px; }
+.dist-bar { display: flex; height: 12px; border-radius: 4px; overflow: hidden; background: var(--surface-3); }
+.dist-bar > i { display: block; height: 100%; }
+.dist-bar .s-small { background: var(--danger); }
+.dist-bar .s-med { background: #e0a008; }
+.dist-bar .s-large { background: var(--ok); }
+.class-share { display: flex; flex-direction: column; gap: 5px; }
+.cs-row { display: grid; grid-template-columns: 90px 1fr 44px 44px; gap: 8px; align-items: center; font-size: 11.5px; }
+.cs-name { color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cs-bar { height: 7px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+.cs-bar > i { display: block; height: 100%; border-radius: 4px; }
+.cs-num { text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.cs-img { text-align: right; color: var(--ink-4); font-size: 10.5px; }
+
+.rec-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.rec { padding: 8px 10px; border-radius: var(--r-sm); background: var(--accent-soft); border: 1px solid var(--accent-line); }
+.rec-k { font-family: var(--mono); font-size: 10.5px; color: var(--accent-ink); }
+.rec-v { font-size: 15px; font-weight: 650; color: var(--ink); margin-top: 1px; }
+.rec-tip { font-size: 10px; color: var(--ink-3); margin-top: 1px; }
+
+@media (max-width: 1080px) {
+  .health-body { grid-template-columns: 1fr; }
+  .health-metrics { grid-template-columns: repeat(2, 1fr); }
+  .hr-grid { grid-template-columns: 1fr; }
+}

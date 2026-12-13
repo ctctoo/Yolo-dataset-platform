@@ -23,6 +23,7 @@ const S = {
   jobSig: '',
   trainModel: null,
   trainBases: null,
+  health: null,
   logOffset: null,
   logFollow: true,
   metricsEpoch: -1,
@@ -66,6 +67,7 @@ async function boot() {
   } catch (e) { toast('无法连接后端：' + e.message, 'err'); }
   await loadDatasets();
   const target = parseHash();
+  S.reportRequested = /(?:^|[#&])report=1/.test(location.hash || '');
   const initial = (target && S.datasets.find((d) => d.id === target.ds)) || S.datasets[0];
   if (initial) {
     await selectDataset(initial.id);
@@ -216,6 +218,7 @@ function switchView(key) {
     saveAnnotations(false);
   }
   S.view = key;
+  if (key === 'overview' || key === 'train') S.health = null;  // 标注/导入可能改了数据，进页面重查一次
   stopPolling();
   renderTabs();
   renderView();
@@ -403,8 +406,245 @@ function renderOverview(view) {
     ]),
   ]);
 
-  view.append(stepsBlock(), cards, h('div', { class: 'grid c2 mt16' }, [classCard, infoCard]));
+  const healthCard = h('div', { class: 'card mt16', id: 'health-card' }, [
+    h('div', { class: 'card-sub', text: '正在体检数据…' }),
+  ]);
+  view.append(stepsBlock(), cards, healthCard, h('div', { class: 'grid c2 mt16' }, [classCard, infoCard]));
+  loadHealth().then((hl) => renderHealthCard(healthCard, hl));
 }
+
+/* ================================================================ 数据体检 */
+async function loadHealth(force = false) {
+  if (!S.dataset) return null;
+  if (!force && S.health && S.health.dataset_id === S.dataset.id) return S.health;
+  try {
+    S.health = await API.get(`/api/datasets/${S.dataset.id}/health`);
+  } catch (_) {
+    S.health = null;
+  }
+  return S.health;
+}
+
+const SEV = {
+  critical: ['danger', '严重'],
+  warning: ['warn', '建议'],
+  info: ['line', '提示'],
+};
+
+const HEALTH_LEVEL = {
+  good: ['ok', '数据可用'],
+  fair: ['warn', '需要关注'],
+  poor: ['danger', '不建议直接训练'],
+};
+
+function healthMetric(label, value, sub) {
+  return h('div', { class: 'hm' }, [
+    h('div', { class: 'hm-label', text: label }),
+    h('div', { class: 'hm-value', text: value }),
+    sub ? h('div', { class: 'hm-sub', text: sub }) : null,
+  ]);
+}
+
+function renderHealthCard(host, health) {
+  if (!host) return;
+  clear(host);
+  if (!health) {
+    host.append(h('div', { class: 'card-sub', text: '体检数据暂不可用' }));
+    return;
+  }
+  const [lvCls, lvText] = HEALTH_LEVEL[health.level] || ['line', '未知'];
+  const sum = health.summary || {};
+  const box = health.box_stats || {};
+  const imb = health.imbalance || {};
+  const issues = health.issues || [];
+  const urgent = issues.filter((i) => i.severity !== 'info');
+
+  const kids = [
+    h('div', { class: 'card-head' }, [
+      h('div', { class: 'grow' }, [
+        h('div', { class: 'card-title' }, ['数据体检', h('span', { class: `badge ${lvCls}`, text: `${health.score} 分` })]),
+        h('div', { class: 'card-sub', text: urgent.length
+          ? `${urgent.length} 项待处理，处理完再训练，指标更可信。`
+          : '未发现影响训练的问题。' }),
+      ]),
+      h('div', { class: 'actions' }, [
+        h('button', { class: 'btn sm ghost', text: '重新体检', onclick: async () => {
+          const hl = await loadHealth(true);
+          renderHealthCard(host, hl);
+        } }),
+        h('button', { class: 'btn sm', text: '完整报告', onclick: () => healthReportDialog(health) }),
+      ]),
+    ]),
+    h('div', { class: 'health-body' }, [
+      h('div', { class: `health-score ${health.level}` }, [
+        h('div', { class: 'hs-num', text: String(health.score) }),
+        h('div', { class: 'hs-level', text: lvText }),
+        h('div', { class: 'hs-bar' }, [h('i', { style: { width: `${health.score}%` } })]),
+      ]),
+      h('div', { class: 'health-metrics' }, [
+        healthMetric('类别均衡', imb.ratio ? `${imb.ratio}:1` : '—',
+          imb.ratio && imb.ratio >= 5 ? `少数类「${imb.minority?.name || '-'}」` : '分布正常'),
+        healthMetric('小目标占比', `${Math.round((box.small_ratio || 0) * 100)}%`,
+          `短边中位 ${box.median_short_side_px || 0}px`),
+        healthMetric('标注密度', `${sum.avg_boxes_per_image ?? 0}`, `框 / 图`),
+        healthMetric('待标注', `${sum.unlabeled_count ?? 0} 张`,
+          (sum.unlabeled_count || 0) ? '会被训练集剔除' : '全部已标注'),
+      ]),
+    ]),
+    issues.length
+      ? h('div', { class: 'health-issues' }, issues.slice(0, 4).map((it) => {
+          const [cls, label] = SEV[it.severity] || ['line', '提示'];
+          return h('div', { class: 'hi' }, [
+            h('span', { class: `hi-dot ${it.severity}` }),
+            h('div', { class: 'hi-body' }, [
+              h('div', { class: 'hi-title' }, [h('span', { text: it.title }), h('span', { class: `badge ${cls}`, text: label })]),
+              h('div', { class: 'hi-detail', text: it.detail }),
+            ]),
+            issueButton(it),
+          ]);
+        }))
+      : null,
+    issues.length > 4
+      ? h('div', { class: 'mt8' }, [h('button', { class: 'link-btn', text: `还有 ${issues.length - 4} 条 → 查看完整报告`, onclick: () => healthReportDialog(health) })])
+      : null,
+  ].filter(Boolean);
+  host.append(...kids);
+
+  // 深链接 #...&report=1 直接展开完整报告（便于分享/截图）
+  if (S.reportRequested && !S.reportShown) {
+    S.reportShown = true;
+    healthReportDialog(health);
+  }
+}
+
+function issueButton(it) {
+  const a = it.action;
+  if (!a) return null;
+  if (a.type === 'view') {
+    return h('button', { class: 'btn sm ghost', text: a.label || '去处理', onclick: () => switchView(a.target) });
+  }
+  if (a.type === 'train') {
+    return h('button', { class: 'btn sm', text: a.label || '按建议训练', onclick: () => applyRecommendations(S.health?.recommendations) });
+  }
+  return null;
+}
+
+function distBar(parts, total) {
+  const sum = total || parts.reduce((a, b) => a + b.value, 0) || 1;
+  return h('div', { class: 'dist-bar' }, parts.map((p) =>
+    h('i', { class: p.cls, style: { width: `${(p.value / sum) * 100}%` }, title: `${p.label} ${p.value}` })));
+}
+
+function healthReportDialog(health) {
+  const sum = health.summary || {};
+  const box = health.box_stats || {};
+  const rec = health.recommendations || {};
+  const classes = health.classes || [];
+  const maxBox = Math.max(1, ...classes.map((c) => c.box_count || 0));
+
+  const content = h('div', { class: 'health-report' }, [
+    h('div', { class: 'hr-block' }, [
+      h('div', { class: 'hr-title', text: '推荐训练参数' }),
+      h('div', { class: 'rec-grid' }, [
+        recCell('imgsz', rec.imgsz, '小目标多则加大'),
+        recCell('epochs', rec.epochs, '按数据规模'),
+        recCell('batch', rec.batch, '显存内尽量大'),
+        recCell('mosaic', rec.mosaic, '小数据集关闭'),
+        recCell('lr0', rec.lr0, '数据少则降学习率'),
+        recCell('patience', rec.patience, '早停轮数'),
+      ]),
+      h('div', { class: 'row mt12' }, [
+        h('span', { class: 'small muted', text: `另建议验证集占比 ${Math.round((rec.val_ratio || 0.15) * 100)}%` }),
+        h('span', { class: 'spacer', style: { flex: '1' } }),
+        h('button', {
+          class: 'btn sm primary', text: '去训练页应用',
+          onclick: () => { close(); S.pendingRec = rec; switchView('train'); },
+        }),
+      ]),
+    ]),
+    h('div', { class: 'hr-grid' }, [
+      h('div', { class: 'hr-block' }, [
+        h('div', { class: 'hr-title', text: '目标尺寸分布（COCO 定义）' }),
+        distBar([
+          { label: '小 (<32²)', value: box.small || 0, cls: 's-small' },
+          { label: '中 (32²~96²)', value: box.medium || 0, cls: 's-med' },
+          { label: '大 (≥96²)', value: box.large || 0, cls: 's-large' },
+        ], sum.box_count),
+        h('div', { class: 'tiny muted mt8', text: `小 ${box.small || 0} · 中 ${box.medium || 0} · 大 ${box.large || 0}；短边中位 ${box.median_short_side_px || 0}px` }),
+      ]),
+      h('div', { class: 'hr-block' }, [
+        h('div', { class: 'hr-title', text: '标注质量' }),
+        h('dl', { class: 'kv' }, [
+          h('dt', { text: '极小框' }), h('dd', { text: `${box.tiny || 0} 个（短边 <8px）` }),
+          h('dt', { text: '极端长宽比' }), h('dd', { text: `${box.extreme_aspect || 0} 个（>5:1）` }),
+          h('dt', { text: '贴边截断' }), h('dd', { text: `${box.edge || 0} 个` }),
+          h('dt', { text: '空类别' }), h('dd', { text: `${sum.empty_classes || 0} 个` }),
+        ]),
+      ]),
+    ]),
+    h('div', { class: 'hr-block' }, [
+      h('div', { class: 'hr-title', text: '类别分布' }),
+      classShareRows(classes, maxBox),
+    ]),
+    h('div', { class: 'hr-block' }, [
+      h('div', { class: 'hr-title', text: `全部问题（${(health.issues || []).length}）` }),
+      (health.issues || []).length
+        ? h('div', { class: 'health-issues' }, health.issues.map((it) => {
+            const [cls, label] = SEV[it.severity] || ['line', '提示'];
+            return h('div', { class: 'hi' }, [
+              h('span', { class: `hi-dot ${it.severity}` }),
+              h('div', { class: 'hi-body' }, [
+                h('div', { class: 'hi-title' }, [h('span', { text: it.title }), h('span', { class: `badge ${cls}`, text: label })]),
+                h('div', { class: 'hi-detail', text: it.detail }),
+              ]),
+              issueButton(it),
+            ]);
+          }))
+        : h('div', { class: 'small muted', text: '没有问题，可以直接训练。' }),
+    ]),
+  ]);
+  const { close } = modal({ title: '数据体检报告', content, okText: '关闭', cancelText: '', width: '760px' });
+}
+
+function recCell(k, v, tip) {
+  return h('div', { class: 'rec' }, [
+    h('div', { class: 'rec-k', text: k }),
+    h('div', { class: 'rec-v', text: String(v ?? '-') }),
+    h('div', { class: 'rec-tip', text: tip }),
+  ]);
+}
+
+function classShareRows(classes, maxBox) {
+  if (!classes.length) return h('div', { class: 'small muted', text: '还没有类别' });
+  return h('div', { class: 'class-share' }, classes.map((c) => h('div', { class: 'cs-row' }, [
+    h('span', { class: 'cs-name', text: c.name }),
+    h('span', { class: 'cs-bar' }, [h('i', { style: { width: `${((c.box_count || 0) / maxBox) * 100}%`, background: c.color } })]),
+    h('span', { class: 'cs-num', text: String(c.box_count || 0) }),
+    h('span', { class: 'cs-img', text: `${c.image_count || 0} 图` }),
+  ])));
+}
+
+function applyRecommendations(rec) {
+  if (!rec) return;
+  const map = {
+    imgsz: rec.imgsz, epochs: rec.epochs, batch: rec.batch,
+    mosaic: rec.mosaic, lr0: rec.lr0, patience: rec.patience,
+    close_mosaic: rec.close_mosaic,
+  };
+  let n = 0;
+  $$('[data-k]').forEach((el) => {
+    const k = el.dataset.k;
+    if (!(k in map) || map[k] == null) return;
+    el.value = String(map[k]);
+    n += 1;
+  });
+  if (!n) {
+    toast('请先切到「训练」页再应用推荐参数', 'err');
+    return;
+  }
+  toast(`已应用 ${n} 项推荐参数：imgsz ${map.imgsz} / epochs ${map.epochs} / mosaic ${map.mosaic}`, 'ok');
+}
+
 
 function statCard(label, value, sub, icon) {
   return h('div', { class: 'stat' }, [
@@ -1183,6 +1423,22 @@ async function renderTrain(view) {
   const steps = readinessSteps();
   const ready = steps.slice(0, 4).every((s) => s.done);
   const blockedStep = steps.slice(0, 4).find((s) => !s.done);
+  const health = await loadHealth();
+  const urgent = (health?.issues || []).filter((i) => i.severity !== 'info');
+  const rec = health?.recommendations || {};
+
+  const healthBanner = health ? h('div', { class: `banner ${health.level === 'poor' ? 'danger' : health.level === 'fair' ? 'warn' : 'ok'} mb12` }, [
+    h('div', { class: 'grow' }, [
+      h('div', { class: 'bn-title' }, [`数据体检 ${health.score} 分 · `, h('span', { text: health.level === 'good' ? '可用' : health.level === 'fair' ? '需关注' : '不建议直接训练' })],
+        h('span', { class: 'muted', text: urgent.length ? ` · ${urgent.length} 项待处理` : ' · 无阻塞问题' })),
+      h('div', { class: 'bn-body' }, [
+        urgent.length
+          ? urgent.map((i) => i.title).slice(0, 3).join('；')
+          : `推荐 imgsz ${rec.imgsz} · epochs ${rec.epochs} · mosaic ${rec.mosaic} · lr0 ${rec.lr0}`,
+      ]),
+    ]),
+    h('button', { class: 'btn sm', text: '应用推荐参数', onclick: () => applyRecommendations(rec) }),
+  ]) : null;
 
   // tip 允许是字符串，也允许直接传已构建的节点（如动态的初始权重提示）
   const field = (label, input, tip) => h('div', { class: 'field' }, [
@@ -1289,6 +1545,7 @@ async function renderTrain(view) {
         h('div', { class: 'card-sub', text: '参数随任务存档，可在任务详情里复查；训练前会自动按最新标注重建 yolo/ 与 data.yaml。' }),
       ]),
     ]),
+    healthBanner,
     h('div', { class: 'section-label', text: '基础' }),
     h('div', { class: 'grid c3' }, [
       modelField,
@@ -1344,6 +1601,12 @@ async function renderTrain(view) {
 
   const detailHost = h('div', { id: 'job-detail-host' });
   view.append(detailHost);
+
+  if (S.pendingRec) {
+    const r = S.pendingRec;
+    S.pendingRec = null;
+    applyRecommendations(r);
+  }
 
   await refreshJobList();
   if (S.jobId) await renderJobDetail();
