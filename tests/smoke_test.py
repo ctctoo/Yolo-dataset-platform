@@ -154,10 +154,23 @@ def main() -> int:
     metrics = call("GET", f"/api/jobs/{job_id}/metrics")
     step("读取指标", lambda: f"{metrics['total_epochs']} 轮, best mAP50-95={metrics['best_mAP50_95']}, 曲线={list(metrics['curves'])}")
 
-    # 11) 推理预览
+    # 11) 推理预览（并验证预览图 URL 真的能取到，防止“URL 有了但文件没落盘”）
     pred = call("POST", f"/api/jobs/{job_id}/predict",
                 {"image_id": first["id"], "conf": 0.2, "iou": 0.45, "imgsz": args.imgsz})
-    step("模型推理预览", lambda: f"{pred['count']} 个检测, {pred['elapsed_ms']}ms, preview={bool(pred['preview_url'])}")
+
+    def check_preview():
+        url = pred.get("preview_url")
+        if not url:
+            raise AssertionError("没有返回 preview_url")
+        import urllib.request as _u
+
+        with _u.urlopen(BASE + url, timeout=30) as resp:
+            size = len(resp.read())
+            if resp.status != 200 or size == 0:
+                raise AssertionError(f"预览图不可用：status={resp.status} size={size}")
+        return f"{pred['count']} 个检测, {pred['elapsed_ms']}ms, 预览图 {size // 1024}KB 可访问"
+
+    step("模型推理预览", check_preview)
 
     # 11b) 模型清单
     models = call("GET", "/api/models")["items"]

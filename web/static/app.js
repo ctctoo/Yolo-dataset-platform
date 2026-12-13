@@ -1665,8 +1665,20 @@ async function renderJobPredict(body, job) {
         image_id: imageId, conf: Number(confInput.value) || 0.25, iou: 0.45, imgsz: job.params?.imgsz || 640,
       });
       clear(stage);
-      if (r.preview_url) stage.append(h('img', { src: `${r.preview_url}?t=${Date.now()}` }));
-      else stage.append(h('div', { class: 'small muted', text: '预览图生成失败，但检测结果如下' }));
+      if (r.preview_url) {
+        stage.append(h('img', {
+          src: `${r.preview_url}${r.preview_url.includes('?') ? '&' : '?'}t=${Date.now()}`,
+          onerror: (e) => {
+            e.target.remove();
+            stage.append(h('div', { class: 'small', style: { color: '#8e9aab', textAlign: 'center', padding: '24px' } }, [
+              h('div', { text: '预览图加载失败' }),
+              h('div', { class: 'tiny', text: '检测数值仍然有效，见右侧结果；可尝试刷新或查看结果包' }),
+            ]));
+          },
+        }));
+      } else {
+        stage.append(h('div', { class: 'small', style: { color: '#8e9aab' }, text: '预览图生成失败，但检测结果如下' }));
+      }
       clear(infoBox);
       infoBox.append(
         h('div', { class: 'row' }, [
@@ -2035,7 +2047,17 @@ function renderRunSummary(r) {
     onclick: () => window.open(it.preview_url, '_blank'),
     title: '点击查看原图',
   }, [
-    h('img', { src: it.preview_url, loading: 'lazy' }),
+    h('img', {
+      src: it.preview_url,
+      loading: 'lazy',
+      onerror: (e) => {
+        e.target.style.display = 'none';
+        e.target.parentElement.style.minHeight = '120px';
+        e.target.parentElement.style.display = 'grid';
+        e.target.parentElement.style.placeItems = 'center';
+        e.target.parentElement.append(h('span', { class: 'tiny', style: { color: '#8e9aab' }, text: '预览不可用' }));
+      },
+    }),
     h('figcaption', {}, [
       h('span', { text: it.filename || `frame ${it.frame}` }),
       h('span', { text: `${it.count ?? 0} 个`, style: { color: it.count ? 'var(--accent)' : 'var(--muted)' } }),

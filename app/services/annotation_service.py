@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import quote
 
 from app import db
 from app.services import dataset_service
@@ -26,9 +27,9 @@ from config import settings
 
 
 def media_url(path: Path) -> str:
-    """把 data/ 下的绝对路径转成可静态访问的 URL。"""
+    """把 data/ 下的绝对路径转成可静态访问的 URL（对中文/&/空格等做百分号编码）。"""
     rel = path.relative_to(settings.DATA_DIR).as_posix()
-    return "/media/" + rel
+    return "/media/" + quote(rel)
 
 
 def class_index_map(dataset_id: int) -> dict[int, int]:

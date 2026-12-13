@@ -23,6 +23,7 @@ import time
 import zipfile
 from collections import Counter
 from datetime import datetime
+from urllib.parse import quote
 from pathlib import Path
 
 from app import db
@@ -201,7 +202,7 @@ def get_run(run_id: int) -> dict:
 
 def media_url(path: Path) -> str:
     rel = path.relative_to(settings.DATA_DIR).as_posix()
-    return "/media/" + rel
+    return "/media/" + quote(rel)
 
 
 # ------------------------------------------------------------------ 入口 1：数据集图片

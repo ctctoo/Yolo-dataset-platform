@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 from pathlib import Path
@@ -99,10 +100,24 @@ def _extract(result) -> tuple[list[dict], str | None]:
 
 
 def _save_plot(result, dest: Path) -> str | None:
+    """
+    把带框图写到 dest 并返回 URL。
+    两个坑都在这儿处理：
+      1. 目录可能还不存在（cv2.imwrite 不会自动建目录，且失败只返回 False 不抛异常）；
+      2. Windows 下 cv2.imwrite 对含中文的路径可能静默失败 —— 改用 imencode + ndarray.tofile
+         （tofile 走 Python 文件 API，Unicode 安全）。
+    """
     try:
         import cv2
 
-        cv2.imwrite(str(dest), result.plot())
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        annotated = result.plot()  # BGR ndarray
+        ok, buf = cv2.imencode(".jpg", annotated)
+        if not ok:
+            return None
+        buf.tofile(str(dest))
+        if not dest.exists() or dest.stat().st_size == 0:
+            return None
         return annotation_service.media_url(dest)
     except Exception:  # noqa: BLE001  画图失败不影响数值结果
         return None
@@ -140,7 +155,8 @@ def predict_many(
     out: list[dict] = []
     for path, r in zip(paths, results):
         dets, _ = _extract(r)
-        url = _save_plot(r, out_dir / f"{path.stem}_pred.jpg")
+        safe = re.sub(r"[^\w\-]+", "_", path.stem)[:48] or "img"
+        url = _save_plot(r, out_dir / f"{safe}_pred.jpg")
         out.append(
             {
                 "filename": path.name,
@@ -189,7 +205,8 @@ def predict(
     r = results[0]
 
     detections, _names = _extract(r)
-    dest = (out_dir or (job_dir(job_id) / "predictions")) / f"{int(time.time() * 1000)}_{image_path.stem}.jpg"
+    safe_stem = re.sub(r"[^\w\-]+", "_", image_path.stem)[:48] or "img"
+    dest = (out_dir or (job_dir(job_id) / "predictions")) / f"{int(time.time() * 1000)}_{safe_stem}.jpg"
     preview_url = _save_plot(r, dest)
 
     payload: dict = {
