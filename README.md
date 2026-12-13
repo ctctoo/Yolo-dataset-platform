@@ -547,3 +547,25 @@ python tests/smoke_test.py --epochs 1 --imgsz 160 --batch 4
 ## 13. License
 
 [MIT](LICENSE) © 2026 Dajak Chan (ctctoo)
+
+## 14. 界面预览
+
+**概览**：上手流程按状态自动点亮，统计/类别分布/存储路径一屏看完
+
+![概览](docs/screenshots/overview.png)
+
+**在线标注**：左缩略图 + 中 Canvas + 右类别与框列表，快捷键全覆盖
+
+![在线标注](docs/screenshots/annotate.png)
+
+**训练**：参数分「基础 / 优化 / 增强」三段，右侧任务卡带状态色条
+
+![训练](docs/screenshots/train.png)
+
+**指标**：loss 与 mAP/P/R 曲线由 `results.csv` 直接渲染
+
+![指标](docs/screenshots/metrics.png)
+
+**模型推理**：批量跑完直接看带框图、类别分布与逐图明细
+
+![模型推理](docs/screenshots/run.png)

@@ -88,6 +88,13 @@ const fmt = {
     return `${v.toFixed(1)} ${u[i]}`;
   },
   time(s) { return s || '-'; },
+  /** "2026-12-13 21:57:03" → 当天显示 21:57，跨天显示 12-13 21:57 */
+  shortTime(s) {
+    if (!s) return '-';
+    const today = new Date().toISOString().slice(0, 10);
+    const str = String(s);
+    return str.startsWith(today) ? str.slice(11, 16) : str.slice(5, 16);
+  },
 };
 
 /* ------------------------------------------------------------ 弹窗 */
