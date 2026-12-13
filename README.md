@@ -110,6 +110,8 @@ yolo训练工作台/
 │   └── static/{style.css, api.js, charts.js, annotate.js, app.js}
 ├── tests/
 │   └── smoke_test.py             # 全链路冒烟测试
+├── tools/
+│   └── cleanup.py                # 清理孤儿任务/数据集目录与过期预览图（默认预览模式）
 ├── weights/                      # 预训练权重目录（*.pt 不入库，见 weights/README.md）
 └── data/                         # 运行期数据（可整体备份/迁移）
 ```
@@ -524,9 +526,20 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 
 ---
 
-## 12. 持续集成（GitHub Actions）
+## 11.1 磁盘维护
 
-`.github/workflows/ci.yml`，push / PR 到 `main` 或手动触发时执行两个 Job：
+运行久了会积累两类垃圾：删除数据集时遗留的孤儿任务目录、以及每次「运行推理」产生的临时预览图。
+
+```bash
+python tools/cleanup.py               # 预览：能清出多少、清哪些
+python tools/cleanup.py --apply       # 执行
+python tools/cleanup.py --keep 20 --apply   # 每个任务保留最近 20 张预览图
+```
+
+只清理 `data/jobs/{id}`、`data/datasets/{id}`（DB 中已不存在的）与 `jobs/*/predictions/`，
+不会碰任何仍在使用的图片、标注与权重。
+
+## 12. 持续集成（GitHub Actions）`.github/workflows/ci.yml`，push / PR 到 `main` 或手动触发时执行两个 Job：
 
 | Job | 内容 | 耗时（参考） |
 |-----|------|--------------|

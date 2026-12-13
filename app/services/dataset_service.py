@@ -10,7 +10,7 @@ import shutil
 from pathlib import Path
 
 from app import db
-from app.utils import dataset_dir, ensure_dataset_dirs, images_dir, labels_dir, sanitize_filename
+from app.utils import dataset_dir, ensure_dataset_dirs, images_dir, job_dir, labels_dir, sanitize_filename
 
 
 # ------------------------------------------------------------------ 数据集
@@ -80,8 +80,24 @@ def update_dataset(dataset_id: int, name: str | None, description: str | None) -
 def delete_dataset(dataset_id: int) -> None:
     if not db.query_one("SELECT id FROM datasets WHERE id = ?", (dataset_id,)):
         raise KeyError("数据集不存在")
+
+    # 先记下该数据集下的训练任务：DB 会级联删行，但磁盘上的 jobs/{id} 不会自己消失
+    job_rows = db.query_all("SELECT id, status FROM jobs WHERE dataset_id = ?", (dataset_id,))
+
+    # 有任务还在跑就先取消，否则子进程会继续往即将删除的目录里写
+    for row in job_rows:
+        if row["status"] in ("running", "pending"):
+            try:
+                from app.services import train_service  # 延迟导入，避免循环依赖
+
+                train_service.cancel_job(row["id"])
+            except Exception:  # noqa: BLE001
+                pass
+
     db.update("DELETE FROM datasets WHERE id = ?", (dataset_id,))  # 级联删除子表
     shutil.rmtree(dataset_dir(dataset_id), ignore_errors=True)
+    for row in job_rows:
+        shutil.rmtree(job_dir(row["id"]), ignore_errors=True)
 
 
 def dataset_stats(dataset_id: int) -> dict:
