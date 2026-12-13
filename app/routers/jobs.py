@@ -52,11 +52,17 @@ def delete_job(job_id: int):
 
 
 @router.get("/jobs/{job_id}/log")
-def job_log(job_id: int, max_bytes: int = 120_000):
+def job_log(job_id: int, offset: int | None = None, max_bytes: int = 65536):
+    """
+    日志读取。带 offset 时只返回增量（轮询用），不带则返回尾部（首屏用）。
+    返回 {content, offset, size, truncated, has_more}。
+    """
     if not db.query_one("SELECT id FROM jobs WHERE id = ?", (job_id,)):
         raise KeyError("任务不存在")
     max_bytes = max(1024, min(max_bytes, settings.JOB_LOG_TAIL_BYTES * 4))
-    return {"job_id": job_id, "content": train_service.tail_log(job_id, max_bytes)}
+    data = train_service.read_log(job_id, offset=offset, max_bytes=max_bytes)
+    data["job_id"] = job_id
+    return data
 
 
 @router.get("/jobs/{job_id}/metrics")

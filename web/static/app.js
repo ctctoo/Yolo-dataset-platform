@@ -18,6 +18,12 @@ const S = {
   runSource: 'dataset',
   lastRun: null,
   exports: [],
+  jobs: [],
+  lastJob: null,
+  jobSig: '',
+  logOffset: null,
+  logFollow: true,
+  metricsEpoch: -1,
   pollTimer: null,
 };
 
@@ -1264,11 +1270,31 @@ function collectTrainParams() {
   return params;
 }
 
-async function refreshJobList() {
+const JOB_STATUS = {
+  running: ['accent', '训练中'],
+  succeeded: ['ok', '已完成'],
+  failed: ['danger', '失败'],
+  cancelled: ['warn', '已取消'],
+  pending: ['line', '排队中'],
+};
+
+function jobMeta(job) {
+  const model = String(job.model || '').split(/[\\/]/).pop();
+  return `${model} · ${job.current_epoch || 0}/${job.total_epochs} epoch · ${job.params?.imgsz}px · batch ${job.params?.batch}`;
+}
+
+async function fetchJobs() {
+  try { return (await API.get(`/api/jobs?dataset_id=${S.dataset.id}`)).items || []; }
+  catch (_) { return []; }
+}
+
+function jobsSig(jobs) {
+  return jobs.map((j) => `${j.id}:${j.status}`).join('|');
+}
+
+function renderJobList(jobs) {
   const box = $('#job-list');
   if (!box) return;
-  let jobs = [];
-  try { jobs = (await API.get(`/api/jobs?dataset_id=${S.dataset.id}`)).items || []; } catch (_) { jobs = []; }
   clear(box);
   box.append(h('div', { class: 'row between', style: { padding: '12px 14px', borderBottom: '1px solid var(--line)' } }, [
     h('div', { class: 'row' }, [
@@ -1287,15 +1313,11 @@ async function refreshJobList() {
     return;
   }
 
-  const statusMap = {
-    running: ['accent', '训练中'], succeeded: ['ok', '已完成'], failed: ['danger', '失败'],
-    cancelled: ['warn', '已取消'], pending: ['', '排队中'],
-  };
   jobs.forEach((j) => {
-    const [cls, label] = statusMap[j.status] || ['', j.status];
-    const map = j.params?.best_map;
+    const [cls, label] = JOB_STATUS[j.status] || ['line', j.status];
     box.append(h('div', {
       class: `job-card s-${j.status} ${S.jobId === j.id ? 'active' : ''}`,
+      'data-id': String(j.id),
       onclick: () => { S.jobId = j.id; S.jobDetailTab = 'log'; refreshJobList(); renderJobDetail(); },
     }, [
       h('div', { class: 'top' }, [
@@ -1308,7 +1330,7 @@ async function refreshJobList() {
         ]),
       ]),
       h('div', { class: 'meta' }, [
-        h('span', { text: j.model.split('\\').pop() }),
+        h('span', { text: String(j.model || '').split(/[\\/]/).pop() }),
         h('span', {}, [h('b', { text: `${j.current_epoch || 0}/${j.total_epochs}` }), ' epoch']),
         j.best_map != null ? h('span', {}, ['mAP ', h('b', { text: Number(j.best_map).toFixed(3) })]) : null,
         h('span', { text: fmt.shortTime(j.created_at) }),
@@ -1322,98 +1344,245 @@ async function refreshJobList() {
   });
 }
 
+async function refreshJobList() {
+  const jobs = await fetchJobs();
+  S.jobs = jobs;
+  S.jobSig = jobsSig(jobs);
+  renderJobList(jobs);
+}
+
+/** 只更新已有卡片上的进度，不重建列表（避免闪烁） */
+async function tickJobList() {
+  const jobs = await fetchJobs();
+  S.jobs = jobs;
+  if (jobsSig(jobs) !== S.jobSig) {
+    S.jobSig = jobsSig(jobs);
+    renderJobList(jobs);
+    return;
+  }
+  jobs.forEach((j) => {
+    const bar = document.querySelector(`.job-card[data-id="${j.id}"] .progress > i`);
+    if (bar) bar.style.width = `${Math.round((j.progress || 0) * 100)}%`;
+  });
+}
+
+function jobErrorBanner(job) {
+  if (!job.error) return null;
+  const isWeights = /Download failure|权重/i.test(job.error);
+  return h('div', { class: `banner ${isWeights ? 'warn' : 'danger'} mb12` }, [
+    h('div', { class: 'grow' }, [
+      h('div', { class: 'bn-title', text: isWeights ? '缺少预训练权重（不是代码问题）' : '任务未成功' }),
+      h('div', { class: 'bn-body' }, [
+        isWeights
+          ? '把 yolo11n.pt 放进 weights/ 目录即可（有网机器下好再拷过来），或运行 python fetch_weights.py，然后点「重新训练」；无外网时改用 yolo11n.yaml 从零训练。'
+          : job.error.split('\n').slice(0, 2).join(' '),
+      ]),
+    ]),
+    isWeights ? h('button', { class: 'btn sm', text: '重新训练', onclick: () => relaunch(job.id) }) : null,
+  ]);
+}
+
+function renderJobActions(job) {
+  const box = $('#job-actions');
+  if (!box) return;
+  if (box.dataset.status === job.status) return;   // 状态没变就不重建按钮
+  box.dataset.status = job.status;
+  clear(box);
+  const btns = [
+    job.has_model ? h('button', { class: 'btn sm', text: '下载 best.pt', onclick: () => window.open(job.download_url, '_blank') }) : null,
+    job.status === 'running' || job.status === 'pending'
+      ? h('button', { class: 'btn sm danger', text: '取消', onclick: () => cancelJob(job.id) })
+      : h('button', { class: 'btn sm', text: '重新训练', onclick: () => relaunch(job.id) }),
+    h('button', { class: 'btn sm ghost', text: '删除', onclick: () => removeJob(job.id) }),
+    h('button', {
+      class: 'btn sm ghost', text: '收起',
+      onclick: () => { S.jobId = null; stopPolling(); renderJobDetail(); refreshJobList(); },
+    }),
+  ].filter(Boolean);
+  box.append(...btns);
+}
+
 async function renderJobDetail() {
   const host = $('#job-detail-host');
   if (!host) return;
   clear(host);
   if (!S.jobId) return;
 
+  // 切换任务/标签页时重置日志增量游标
+  S.logOffset = null;
+  S.logFollow = true;
+  S.metricsEpoch = -1;
+
   let job;
-  try { job = await API.get(`/api/jobs/${S.jobId}`); } catch (e) { host.append(h('div', { class: 'card', text: e.message })); return; }
+  try { job = await API.get(`/api/jobs/${S.jobId}`); }
+  catch (e) { host.append(h('div', { class: 'card', text: e.message })); return; }
+  S.lastJob = job;
 
   const tabs = [['log', '日志'], ['metrics', '指标曲线'], ['predict', '结果预览']];
   const tabBar = h('div', { class: 'tabs', style: { padding: '0', borderBottom: '1px solid var(--line)', marginBottom: '14px', top: '0' } },
     tabs.map(([k, l]) => h('button', {
-      class: `tab ${S.jobDetailTab === k ? 'active' : ''}`, text: l,
+      class: `tab ${S.jobDetailTab === k ? 'active' : ''}`,
+      text: l,
       onclick: () => { S.jobDetailTab = k; renderJobDetail(); },
     })));
 
-  const statusMap = {
-    running: ['accent', '训练中'], succeeded: ['ok', '已完成'], failed: ['danger', '失败'],
-    cancelled: ['warn', '已取消'], pending: ['', '排队中'],
-  };
-  const [cls, label] = statusMap[job.status] || ['', job.status];
-
-  const head = h('div', { class: 'row between', style: { marginBottom: '10px' } }, [
-    h('div', { class: 'row' }, [
-      h('span', { class: 'badge accent', text: `#${job.id}` }),
-      h('h3', { text: job.name }),
-      h('span', { class: `badge ${cls}`, text: label }),
-      h('span', { class: 'small muted', text: `${job.model} · ${job.current_epoch}/${job.total_epochs} epoch · ${job.params?.imgsz}px · batch ${job.params?.batch}` }),
-    ]),
-    h('div', { class: 'row' }, [
-      job.has_model ? h('button', { class: 'btn sm', text: '下载 best.pt', onclick: () => window.open(job.download_url, '_blank') }) : null,
-      job.status === 'running' || job.status === 'pending'
-        ? h('button', { class: 'btn sm danger', text: '取消', onclick: () => cancelJob(job.id) })
-        : h('button', { class: 'btn sm', text: '重新训练', onclick: () => relaunch(job.id) }),
-      h('button', { class: 'btn sm ghost', text: '删除', onclick: () => removeJob(job.id) }),
-      h('button', { class: 'btn sm ghost', text: '收起', onclick: () => { S.jobId = null; renderJobDetail(); refreshJobList(); } }),
-    ]),
-  ]);
-
+  const [cls, label] = JOB_STATUS[job.status] || ['line', job.status];
   const body = h('div');
+
   host.append(h('div', { class: 'card mt16' }, [
-    head,
-    job.status === 'running' ? h('div', { class: 'progress', style: { marginBottom: '10px' } }, [h('i', { style: { width: `${Math.round((job.progress || 0) * 100)}%` } })]) : null,
-    job.error
-      ? h('div', { class: `banner ${/Download failure|权重/i.test(job.error) ? 'warn' : 'danger'} mb12` }, [
-          h('div', { class: 'grow' }, [
-            h('div', { class: 'bn-title', text: /Download failure|权重/i.test(job.error) ? '缺少预训练权重（不是代码问题）' : '任务未成功' }),
-            h('div', { class: 'bn-body' }, [
-              /Download failure|权重/i.test(job.error)
-                ? '把 yolo11n.pt 放进 weights/ 目录即可（有网机器下好再拷过来），或运行 python fetch_weights.py，然后点「重新训练」；无外网时改用 yolo11n.yaml 从零训练。'
-                : job.error.split('\n').slice(0, 2).join(' '),
-            ]),
-          ]),
-          /Download failure|权重/i.test(job.error)
-            ? h('button', { class: 'btn sm', text: '重新训练', onclick: () => relaunch(job.id) })
-            : null,
-        ])
-      : null,
+    h('div', { class: 'row between', style: { marginBottom: '10px' } }, [
+      h('div', { class: 'row' }, [
+        h('span', { class: 'badge accent', text: `#${job.id}` }),
+        h('h3', { text: job.name }),
+        h('span', { class: `badge ${cls}`, id: 'job-status', text: label }),
+        h('span', { class: 'small muted', id: 'job-meta', text: jobMeta(job) }),
+      ]),
+      h('div', { class: 'row', id: 'job-actions' }),
+    ]),
+    h('div', { class: `progress mb12 ${job.status === 'succeeded' ? 'ok' : job.status === 'failed' ? 'danger' : ''}`, id: 'job-progress' }, [
+      h('i', { id: 'job-progress-bar', style: { width: `${Math.round((job.progress || 0) * 100)}%` } }),
+    ]),
+    jobErrorBanner(job),
     tabBar,
     body,
   ]));
 
-  if (S.jobDetailTab === 'log') renderJobLog(body, job);
-  else if (S.jobDetailTab === 'metrics') await renderJobMetrics(body, job);
-  else await renderJobPredict(body, job);
+  renderJobActions(job);
 
-  // 运行中自动刷新
-  if (job.status === 'running' || job.status === 'pending') {
-    startPolling(async () => {
-      await refreshJobList();
-      if (S.jobId === job.id) await renderJobDetail();
-    }, 2500);
+  if (S.jobDetailTab === 'log') renderJobLogPanel(body, job);
+  else if (S.jobDetailTab === 'metrics') {
+    S.metricsEpoch = job.current_epoch;
+    body.append(h('div', { id: 'metric-host' }));
+    await renderJobMetrics($('#metric-host'), job);
+  } else {
+    await renderJobPredict(body, job);
+  }
+
+  if (job.status === 'running' || job.status === 'pending') startPolling(tickJobDetail, 2000);
+  else stopPolling();
+}
+
+/* ---------------- 日志面板：只 append 增量，不重建 DOM ---------------- */
+function renderJobLogPanel(body, job) {
+  const followBtn = h('button', { class: 'btn sm ghost', id: 'log-follow', text: '跟随最新 ✓' });
+  const statusEl = h('span', { class: 'small muted', id: 'log-status', text: job.status === 'running' ? '实时输出中…' : '已结束' });
+  const pre = h('pre', { class: 'log', id: 'job-log', text: '' });
+
+  const setFollow = (on) => {
+    S.logFollow = on;
+    followBtn.textContent = on ? '跟随最新 ✓' : '跟随最新 ✗';
+    followBtn.classList.toggle('primary', !on);
+    if (on) pre.scrollTop = pre.scrollHeight;
+  };
+
+  followBtn.onclick = () => setFollow(!S.logFollow);
+
+  pre.addEventListener('scroll', () => {
+    const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 24;
+    if (atBottom !== S.logFollow) setFollow(atBottom);
+  });
+
+  const download = () => {
+    const blob = new Blob([pre.textContent || ''], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `job-${job.id}.log`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+
+  body.append(
+    h('div', { class: 'row between mb8' }, [
+      h('div', { class: 'row' }, [statusEl]),
+      h('div', { class: 'row' }, [
+        followBtn,
+        h('button', { class: 'btn sm ghost', text: '清屏', onclick: () => { pre.textContent = ''; S.logOffset = null; } }),
+        h('button', { class: 'btn sm ghost', text: '复制', onclick: () => copyText(pre.textContent || '') }),
+        h('button', { class: 'btn sm ghost', text: '下载', onclick: download }),
+      ]),
+    ]),
+    pre,
+  );
+
+  appendJobLog(job, true);
+}
+
+async function appendJobLog(job, reset = false) {
+  const pre = $('#job-log');
+  if (!pre) return;
+  try {
+    const qs = new URLSearchParams({ max_bytes: '65536' });
+    if (!reset && S.logOffset != null) qs.set('offset', String(S.logOffset));
+    const r = await API.get(`/api/jobs/${job.id}/log?${qs.toString()}`);
+
+    if (reset || r.truncated) pre.textContent = '';
+    if (r.content) {
+      // 1) 去 ANSI 转义；2) Windows 的 \r\n 先归一为 \n（否则会多出一半空行）；
+      // 3) 残留的单独 \r（tqdm 进度覆盖）转成换行；4) 折叠 3+ 连续空行
+      const text = String(r.content)
+        .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+        .replace(/\r\n/g, '\n')
+        .replace(/\r/g, '\n')
+        .replace(/\n{3,}/g, '\n\n');
+      pre.appendChild(document.createTextNode(text));
+      if (pre.textContent.length > 300000) pre.textContent = pre.textContent.slice(-200000);
+    }
+    S.logOffset = r.offset;
+
+    // 跟随最新：布局未完成时 scrollHeight 可能偏小，补一帧再滚一次
+    const stick = () => { if (S.logFollow) pre.scrollTop = pre.scrollHeight; };
+    stick();
+    requestAnimationFrame(stick);
+
+    const st = $('#log-status');
+    if (st) {
+      st.textContent = job.status === 'running'
+        ? `实时输出中 · 已 ${fmt.bytes(r.size || 0)}`
+        : `已结束 · 共 ${fmt.bytes(r.size || 0)}`;
+    }
+  } catch (e) {
+    const st = $('#log-status');
+    if (st) st.textContent = `日志读取失败：${e.message}`;
   }
 }
 
-function renderJobLog(body, job) {
-  const pre = h('pre', { class: 'log', id: 'job-log', text: '加载日志…' });
-  body.append(pre);
-  const load = async () => {
-    try {
-      const r = await API.get(`/api/jobs/${job.id}/log?max_bytes=120000`);
-      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
-      pre.textContent = r.content || '（暂无日志输出）';
-      if (atBottom) pre.scrollTop = pre.scrollHeight;
-    } catch (e) { pre.textContent = e.message; }
-  };
-  load();
-  if (job.status === 'running') {
-    const t = setInterval(() => {
-      if (!$('#job-log')) { clearInterval(t); return; }
-      load();
-    }, 2500);
+/** 轮询：只动状态徽标/进度/日志增量，不重建页面 */
+async function tickJobDetail() {
+  if (!S.jobId) return;
+  let job;
+  try { job = await API.get(`/api/jobs/${S.jobId}`); } catch (_) { return; }
+  if (!job || job.id !== S.jobId) return;
+  S.lastJob = job;
+
+  const badge = $('#job-status');
+  if (badge) {
+    const [cls, label] = JOB_STATUS[job.status] || ['line', job.status];
+    badge.className = `badge ${cls}`;
+    badge.textContent = label;
+  }
+  const meta = $('#job-meta');
+  if (meta) meta.textContent = jobMeta(job);
+  const bar = $('#job-progress-bar');
+  if (bar) bar.style.width = `${Math.round((job.progress || 0) * 100)}%`;
+  const prog = $('#job-progress');
+  if (prog) {
+    prog.className = `progress mb12 ${job.status === 'succeeded' ? 'ok' : job.status === 'failed' ? 'danger' : ''}`;
+  }
+  renderJobActions(job);
+
+  if (S.jobDetailTab === 'log') await appendJobLog(job);
+  else if (S.jobDetailTab === 'metrics' && job.current_epoch !== S.metricsEpoch) {
+    S.metricsEpoch = job.current_epoch;
+    const host = $('#metric-host');
+    if (host) { clear(host); await renderJobMetrics(host, job); }
+  }
+
+  if (job.status !== 'running' && job.status !== 'pending') {
+    stopPolling();
+    await refreshJobList();
+    if (S.jobDetailTab === 'log') await appendJobLog(job);
+  } else {
+    await tickJobList();
   }
 }
 

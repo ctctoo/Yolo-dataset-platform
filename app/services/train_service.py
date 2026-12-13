@@ -251,6 +251,51 @@ def tail_log(job_id: int, max_bytes: int = settings.JOB_LOG_TAIL_BYTES) -> str:
         return fh.read().decode("utf-8", errors="replace")
 
 
+def read_log(
+    job_id: int,
+    offset: int | None = None,
+    max_bytes: int = 65536,
+) -> dict:
+    """
+    增量读日志：
+      * offset=None → 返回尾部 max_bytes（首屏/切回标签页时用）；
+      * offset=N    → 只返回 N 之后的新内容（轮询用，避免反复拉整份日志）。
+    同时返回新的 offset，前端可以只 append 新增文本、不重建 DOM
+    —— 这样滚动位置、文本选中都不会被打断。
+    """
+    path = job_dir(job_id) / "job.log"
+    if not path.exists():
+        return {"content": "", "offset": 0, "size": 0, "truncated": False, "has_more": False}
+
+    size = path.stat().st_size
+    truncated = False
+
+    with open(path, "rb") as fh:
+        if offset is None or offset < 0 or offset > size:
+            # 首屏：只取尾部，并从整行开始，避免半个汉字被截断
+            start = max(0, size - max_bytes)
+            fh.seek(start)
+            data = fh.read()
+            truncated = start > 0
+            if truncated:
+                nl = data.find(b"\n")
+                if nl >= 0:
+                    data = data[nl + 1:]
+            new_offset = size
+        else:
+            fh.seek(offset)
+            data = fh.read(max_bytes)
+            new_offset = offset + len(data)
+
+    return {
+        "content": data.decode("utf-8", errors="replace"),
+        "offset": new_offset,
+        "size": size,
+        "truncated": truncated,
+        "has_more": new_offset < size,
+    }
+
+
 # ------------------------------------------------------------------ 指标
 def read_metrics(job_id: int) -> dict:
     """
