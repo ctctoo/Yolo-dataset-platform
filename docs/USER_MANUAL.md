@@ -224,6 +224,10 @@ python fetch_weights.py  # 预下载 yolo11n.pt（受限网络时用）
 
 ![训练页](screenshots/train.png)
 
+> 体检没通过时，训练页顶部会出现红色横幅并把「开始训练」置灰，右侧直接给「去划分数据 →」等跳转：
+
+![训练页拦截](screenshots/train-bad.png)
+
 ### 7.1 选初始权重（基础模型）
 
 下拉分四组：
