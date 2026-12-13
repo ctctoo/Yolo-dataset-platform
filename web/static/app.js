@@ -1,0 +1,1718 @@
+/* ============================================================
+   主应用：数据集 → 导入 → 标注 → 划分 → 训练 → 评估 → 导出
+   ============================================================ */
+const S = {
+  info: null,
+  datasets: [],
+  dataset: null,
+  stats: null,
+  classes: [],
+  view: 'overview',
+  jobId: null,
+  jobDetailTab: 'log',
+  annotator: null,
+  imgList: { items: [], page: 1, total: 0, filter: { split: 'all', status: 'all', keyword: '' } },
+  currentImage: null,
+  models: [],
+  modelJobId: null,
+  runSource: 'dataset',
+  lastRun: null,
+  exports: [],
+  pollTimer: null,
+};
+
+const TABS = [
+  { key: 'overview', label: '概览' },
+  { key: 'import', label: '数据导入' },
+  { key: 'annotate', label: '在线标注' },
+  { key: 'split', label: '数据划分' },
+  { key: 'train', label: '训练' },
+  { key: 'run', label: '模型推理' },
+  { key: 'export', label: '导出' },
+];
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/* ================================================================ 启动 */
+function parseHash() {
+  const m = /#ds=(\d+)(?:&view=(\w+))?(?:&job=(\d+))?(?:&tab=(\w+))?(?:&auto=(\d))?/.exec(location.hash || '');
+  return m ? {
+    ds: Number(m[1]), view: m[2], job: m[3] ? Number(m[3]) : null, tab: m[4], auto: m[5] === '1',
+  } : null;
+}
+
+function syncHash() {
+  if (!S.dataset) return;
+  let h = `#ds=${S.dataset.id}&view=${S.view}`;
+  if (S.view === 'train' && S.jobId) h += `&job=${S.jobId}&tab=${S.jobDetailTab}`;
+  if (location.hash !== h) history.replaceState(null, '', h);
+}
+
+async function boot() {
+  try {
+    S.info = await API.get('/api/system/info');
+    renderEnv();
+  } catch (e) { toast('无法连接后端：' + e.message, 'err'); }
+  await loadDatasets();
+  const target = parseHash();
+  const initial = (target && S.datasets.find((d) => d.id === target.ds)) || S.datasets[0];
+  if (initial) {
+    await selectDataset(initial.id);
+    if (target) {
+      if (target.job) { S.jobId = target.job; S.jobDetailTab = target.tab || 'log'; }
+      S.autoRun = !!target.auto;
+      if (target.view && TABS.some((t) => t.key === target.view)) {
+        S.view = target.view;
+        renderTabs();
+        renderView();
+      }
+    }
+  } else {
+    renderEmpty();
+  }
+  window.addEventListener('resize', () => { if (S.annotator) S.annotator.draw(); });
+  window.addEventListener('hashchange', async () => {
+    const t = parseHash();
+    if (t && S.dataset && t.ds !== S.dataset.id) await selectDataset(t.ds);
+  });
+}
+
+function renderEnv() {
+  const d = S.info?.device || {};
+  const v = S.info?.versions || {};
+  const el = $('#env-info');
+  clear(el);
+  el.append(
+    h('span', { class: `badge ${d.cuda_available ? 'ok' : ''}`, text: d.cuda_available ? `GPU ${d.gpu}` : 'CPU 训练' }),
+    h('span', { class: 'tiny', text: `ultralytics ${v.ultralytics || '-'} · torch ${(v.torch || '-').replace('+cpu', '')}` }),
+  );
+}
+
+/* ================================================================ 数据集列表 */
+async function loadDatasets() {
+  const res = await API.get('/api/datasets');
+  S.datasets = res.items || [];
+  renderSidebar();
+}
+
+function renderSidebar() {
+  const box = clear($('#dataset-list'));
+  if (!S.datasets.length) {
+    box.append(h('div', { class: 'empty small', text: '还没有数据集' }));
+    return;
+  }
+  S.datasets.forEach((d) => {
+    const active = S.dataset && S.dataset.id === d.id;
+    box.append(h('div', {
+      class: `ds-item ${active ? 'active' : ''}`,
+      onclick: () => selectDataset(d.id),
+    }, [
+      h('div', { class: 'name', text: d.name }),
+      h('div', { class: 'meta', text: `${d.image_count} 张 · ${d.class_count} 类 · 已标注 ${d.labeled_count}` }),
+    ]));
+  });
+}
+
+async function selectDataset(id) {
+  if (S.annotator && S.annotator.dirty) {
+    if (!await confirmDiscard()) return;
+  }
+  const stats = await API.get(`/api/datasets/${id}/stats`);
+  S.dataset = { id, name: stats.name, description: stats.description };
+  S.stats = stats;
+  S.classes = stats.classes || [];
+  S.imgList = { items: [], page: 1, total: 0, filter: { split: 'all', status: 'all', keyword: '' } };
+  S.currentImage = null;
+  S.jobId = null;
+  stopPolling();
+  renderSidebar();
+  renderHeader();
+  renderTabs();
+  renderView();
+  syncHash();
+}
+
+async function reloadDatasetMeta() {
+  if (!S.dataset) return;
+  const stats = await API.get(`/api/datasets/${S.dataset.id}/stats`);
+  S.stats = stats;
+  S.classes = stats.classes || [];
+  S.dataset.name = stats.name;
+  S.dataset.description = stats.description;
+  await loadDatasets();
+  renderHeader();
+}
+
+function renderHeader() {
+  const el = clear($('#ds-header'));
+  if (!S.dataset) return;
+  const st = S.stats || {};
+  el.append(
+    h('h1', { text: S.dataset.name }),
+    h('span', {
+      class: 'sub',
+      text: `${st.image_count || 0} 张图片 · 已标注 ${st.labeled_count || 0} · ${st.total_boxes || 0} 个框 · ${st.class_count || 0} 个类别`,
+    }),
+  );
+}
+
+function renderTabs() {
+  const nav = clear($('#tabs'));
+  if (!S.dataset) return;
+  TABS.forEach((t) => {
+    nav.append(h('button', {
+      class: `tab ${S.view === t.key ? 'active' : ''}`,
+      onclick: () => switchView(t.key),
+      text: t.label,
+    }));
+  });
+}
+
+function switchView(key) {
+  if (S.annotator && S.annotator.dirty && S.view === 'annotate') {
+    saveAnnotations(false);
+  }
+  S.view = key;
+  stopPolling();
+  renderTabs();
+  renderView();
+  syncHash();
+}
+
+function renderView() {
+  const view = clear($('#view'));
+  view.className = `view ${S.view === 'annotate' ? 'flush' : ''}`;
+  if (!S.dataset) { renderEmpty(); return; }
+  const map = {
+    overview: renderOverview,
+    import: renderImport,
+    annotate: renderAnnotate,
+    split: renderSplit,
+    train: renderTrain,
+    run: renderRun,
+    export: renderExport,
+  };
+  map[S.view](view);
+}
+
+function renderEmpty() {
+  const view = clear($('#view'));
+  clear($('#ds-header'));
+  clear($('#tabs'));
+  view.className = 'view';
+  view.append(h('div', { class: 'card center', style: { padding: '46px 20px', maxWidth: '520px', margin: '40px auto' } }, [
+    h('h3', { text: '开始你的第一个数据集' }),
+    h('div', { class: 'hint', text: '创建一个数据集后，即可导入图片、在线标注、划分并训练 YOLO 模型。' }),
+    h('button', { class: 'btn primary', text: '新建数据集', onclick: newDatasetDialog }),
+  ]));
+}
+
+function newDatasetDialog() {
+  const nameInput = h('input', { type: 'text', placeholder: '例如：安全帽检测' });
+  const descInput = h('textarea', { rows: 3, placeholder: '数据集用途、采集场景、标注规范…（可选）' });
+  modal({
+    title: '新建数据集',
+    content: h('div', { class: 'grid' }, [
+      h('div', { class: 'field' }, [h('label', { text: '数据集名称' }), nameInput]),
+      h('div', { class: 'field' }, [h('label', { text: '描述' }), descInput]),
+    ]),
+    okText: '创建',
+    onOk: async () => {
+      if (!nameInput.value.trim()) { toast('请填写名称', 'err'); return false; }
+      try {
+        const ds = await API.post('/api/datasets', { name: nameInput.value.trim(), description: descInput.value.trim() });
+        await loadDatasets();
+        await selectDataset(ds.id);
+        S.view = 'import'; renderTabs(); renderView();
+        toast('数据集已创建', 'ok');
+      } catch (e) { toast(e.message, 'err'); return false; }
+    },
+  });
+}
+
+/* ================================================================ 概览 */
+function renderOverview(view) {
+  const st = S.stats || {};
+  const cards = h('div', { class: 'grid c4' }, [
+    statCard('图片总数', fmt.num(st.image_count), `${st.unlabeled_count || 0} 张未标注`),
+    statCard('已标注', fmt.num(st.labeled_count), st.image_count ? `覆盖率 ${fmt.pct((st.labeled_count || 0) / st.image_count)}` : '—'),
+    statCard('标注框', fmt.num(st.total_boxes), `${st.class_count || 0} 个类别`),
+    statCard('训练集', fmt.num(st.splits?.train), `val ${st.splits?.val || 0} · test ${st.splits?.test || 0}`),
+  ]);
+
+  const classCard = h('div', { class: 'card' }, [
+    h('div', { class: 'row between' }, [
+      h('div', {}, [h('h3', { text: '类别管理' }), h('div', { class: 'hint', text: '类别索引即训练时的 names 顺序，删除后索引会重排，已训练模型需重新训练。' })]),
+      h('button', { class: 'btn sm primary', text: '新增类别', onclick: addClassDialog }),
+    ]),
+    classTable(),
+  ]);
+
+  const infoCard = h('div', { class: 'card' }, [
+    h('h3', { text: '数据集信息' }),
+    h('div', { class: 'hint', text: '数据全部存放在 data/datasets/ 下，可直接拷贝到其它机器复用。' }),
+    h('dl', { class: 'kv' }, [
+      h('dt', { text: '描述' }), h('dd', { text: st.description || '（未填写）' }),
+      h('dt', { text: '创建时间' }), h('dd', { text: st.created_at || '-' }),
+      h('dt', { text: '存储目录' }), h('dd', { class: 'mono tiny', text: S.info ? `${S.info.data_dir}\\datasets\\${S.dataset.id}` : '-' }),
+      h('dt', { text: '划分分布' }), h('dd', { text: `train ${st.splits?.train || 0} / val ${st.splits?.val || 0} / test ${st.splits?.test || 0} / 未分配 ${st.splits?.unassigned || 0}` }),
+    ]),
+    h('div', { class: 'row mt12' }, [
+      h('button', { class: 'btn sm', text: '编辑信息', onclick: editDatasetDialog }),
+      h('button', { class: 'btn sm danger', text: '删除数据集', onclick: deleteDataset }),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn sm ghost', text: '创建训练任务 →', onclick: () => switchView('train') }),
+    ]),
+    st.empty_classes ? h('div', { class: 'badge warn mt12', text: `有 ${st.empty_classes} 个类别还没有标注框` }) : null,
+  ]);
+
+  view.append(cards, h('div', { class: 'grid c2 mt16' }, [classCard, infoCard]));
+}
+
+function statCard(k, v, sub) {
+  return h('div', { class: 'stat' }, [
+    h('div', { class: 'k', text: k }),
+    h('div', { class: 'v' }, [String(v ?? '-'), sub ? h('small', { text: `  ${sub}` }) : null]),
+  ]);
+}
+
+function classTable() {
+  if (!S.classes.length) return h('div', { class: 'empty small', text: '还没有类别，先新增 2~3 个类别再开始标注' });
+  const rows = S.classes.map((c, i) => h('tr', {}, [
+    h('td', { class: 'mono', text: i }),
+    h('td', {}, [h('span', { style: { display: 'inline-block', width: '9px', height: '9px', borderRadius: '2px', background: c.color, marginRight: '7px' }, }), c.name]),
+    h('td', { class: 'num', text: fmt.num(c.box_count) }),
+    h('td', { class: 'num', text: fmt.num(c.image_count) }),
+    h('td', { class: 'nowrap' }, [
+      h('button', { class: 'btn sm ghost', text: '重命名', onclick: () => renameClassDialog(c) }),
+      h('button', { class: 'btn sm ghost', text: '删除', onclick: () => deleteClass(c) }),
+    ]),
+  ]));
+  return h('table', {}, [
+    h('thead', {}, [h('tr', {}, [
+      h('th', { text: '索引' }), h('th', { text: '类别名' }),
+      h('th', { class: 'num', text: '标注框' }), h('th', { class: 'num', text: '图片数' }), h('th', { text: '' }),
+    ])]),
+    h('tbody', {}, rows),
+  ]);
+}
+
+function addClassDialog() {
+  const input = h('input', { type: 'text', placeholder: '类别名，如 helmet' });
+  modal({
+    title: '新增类别', content: h('div', { class: 'field' }, [h('label', { text: '类别名称' }), input]),
+    okText: '创建',
+    onOk: async () => {
+      if (!input.value.trim()) { toast('请填写类别名', 'err'); return false; }
+      try {
+        await API.post(`/api/datasets/${S.dataset.id}/classes`, { name: input.value.trim() });
+        await reloadDatasetMeta();
+        renderView();
+        toast('类别已添加', 'ok');
+      } catch (e) { toast(e.message, 'err'); return false; }
+    },
+  });
+}
+
+function renameClassDialog(c) {
+  const input = h('input', { type: 'text', value: c.name });
+  modal({
+    title: `重命名类别 #${S.classes.indexOf(c)}`, content: h('div', { class: 'field' }, [h('label', { text: '类别名称' }), input]),
+    okText: '保存',
+    onOk: async () => {
+      try {
+        await API.patch(`/api/classes/${c.id}`, { name: input.value.trim() });
+        await reloadDatasetMeta(); renderView();
+        toast('已更新', 'ok');
+      } catch (e) { toast(e.message, 'err'); return false; }
+    },
+  });
+}
+
+async function deleteClass(c) {
+  if (c.box_count > 0) {
+    const ok = await confirmDialog('删除类别', `类别「${c.name}」下还有 ${c.box_count} 个标注框，删除将一并移除这些标注，确定继续？`, true);
+    if (!ok) return;
+    try {
+      await API.del(`/api/classes/${c.id}?force=true`);
+      await reloadDatasetMeta(); renderView();
+      toast('类别已删除', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  } else {
+    try {
+      await API.del(`/api/classes/${c.id}`);
+      await reloadDatasetMeta(); renderView();
+    } catch (e) { toast(e.message, 'err'); }
+  }
+}
+
+function editDatasetDialog() {
+  const nameInput = h('input', { type: 'text', value: S.dataset.name });
+  const descInput = h('textarea', { rows: 4, text: S.dataset.description || '' });
+  modal({
+    title: '编辑数据集信息',
+    content: h('div', { class: 'grid' }, [
+      h('div', { class: 'field' }, [h('label', { text: '名称' }), nameInput]),
+      h('div', { class: 'field' }, [h('label', { text: '描述' }), descInput]),
+    ]),
+    okText: '保存',
+    onOk: async () => {
+      try {
+        await API.patch(`/api/datasets/${S.dataset.id}`, { name: nameInput.value.trim(), description: descInput.value });
+        await reloadDatasetMeta(); renderView();
+        toast('已保存', 'ok');
+      } catch (e) { toast(e.message, 'err'); return false; }
+    },
+  });
+}
+
+async function deleteDataset() {
+  const ok = await confirmDialog('删除数据集', `将删除「${S.dataset.name}」的全部图片、标注、训练任务与磁盘文件，且不可恢复。`, true);
+  if (!ok) return;
+  try {
+    await API.del(`/api/datasets/${S.dataset.id}`);
+    S.dataset = null; S.stats = null; S.classes = [];
+    await loadDatasets();
+    if (S.datasets.length) await selectDataset(S.datasets[0].id);
+    else renderEmpty();
+    toast('数据集已删除', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+/* ================================================================ 导入 */
+function renderImport(view) {
+  const reportBox = h('div', { id: 'import-report' });
+
+  const imagesZone = dropzone('拖拽图片到此处，或点击选择', `支持 ${(S.info?.limits?.image_exts || []).join(' / ')}，单图 ≤ ${S.info?.limits?.max_single_image_mb || 32}MB`, (files) => doImportFiles(files));
+  const zipZone = dropzone('拖拽 .zip 压缩包到此处', '若压缩包内含 labels/ 与 data.yaml，将自动导入已有标注', (files) => doImportZip(files[0]));
+
+  const dirInput = h('input', { type: 'text', placeholder: 'D:\\datasets\\helmet\\images' });
+  const recursive = h('input', { type: 'checkbox', checked: true });
+  const dirCard = h('div', { class: 'field' }, [
+    h('label', { text: '服务器本地目录（大数据集推荐，不经过浏览器上传）' }),
+    h('div', { class: 'row' }, [
+      dirInput,
+      h('label', { class: 'check nowrap' }, [recursive, '包含子目录']),
+      h('button', {
+        class: 'btn primary nowrap', text: '导入目录',
+        onclick: async () => {
+          if (!dirInput.value.trim()) { toast('请填写目录路径', 'err'); return; }
+          await withBusy('正在扫描并导入…', async () => {
+            const r = await API.post(`/api/datasets/${S.dataset.id}/import/directory?path=${encodeURIComponent(dirInput.value.trim())}&recursive=${recursive.checked}`);
+            showImportReport(r); await reloadDatasetMeta();
+          });
+        },
+      }),
+    ]),
+    h('div', { class: 'tip', text: '目录内若存在同名 .txt 或 labels/ 子目录，会自动作为 YOLO 标签导入。' }),
+  ]);
+
+  view.append(
+    h('div', { class: 'card' }, [
+      h('h3', { text: '导入数据' }),
+      h('div', { class: 'hint', text: '导入即校验：解码检测、分辨率检查、EXIF 方向纠正、RGB 转换、MD5 去重。' }),
+      h('div', { class: 'grid c2' }, [
+        h('div', { class: 'field' }, [h('label', { text: '图片文件' }), imagesZone]),
+        h('div', { class: 'field' }, [h('label', { text: '压缩包' }), zipZone]),
+      ]),
+      h('div', { class: 'mt16' }, [dirCard]),
+    ]),
+    reportBox,
+  );
+}
+
+function dropzone(title, sub, onFiles) {
+  const input = h('input', { type: 'file', multiple: true, style: { display: 'none' } });
+  input.addEventListener('change', () => { if (input.files.length) onFiles(Array.from(input.files)); input.value = ''; });
+  const zone = h('div', { class: 'dropzone' }, [
+    h('div', { class: 'big', text: title }),
+    h('div', { class: 'small', text: sub }),
+    input,
+  ]);
+  zone.addEventListener('click', () => input.click());
+  zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+  zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+  zone.addEventListener('drop', (e) => {
+    e.preventDefault(); zone.classList.remove('over');
+    const files = Array.from(e.dataTransfer.files || []);
+    if (files.length) onFiles(files);
+  });
+  return zone;
+}
+
+async function withBusy(msg, fn) {
+  const t = h('div', { class: 'badge accent', text: msg });
+  $('#toast').appendChild(t);
+  try { await fn(); } catch (e) { toast(e.message, 'err'); } finally { t.remove(); }
+}
+
+async function doImportFiles(files) {
+  const fd = new FormData();
+  files.forEach((f) => fd.append('files', f));
+  await withBusy(`正在上传并校验 ${files.length} 个文件…`, async () => {
+    const r = await API.form(`/api/datasets/${S.dataset.id}/import/images`, fd);
+    showImportReport(r);
+    await reloadDatasetMeta();
+    if (S.view === 'import') renderView();
+  });
+}
+
+async function doImportZip(file) {
+  const fd = new FormData();
+  fd.append('file', file);
+  await withBusy('正在解压并导入压缩包…', async () => {
+    const r = await API.form(`/api/datasets/${S.dataset.id}/import/zip`, fd);
+    showImportReport(r);
+    await reloadDatasetMeta();
+    if (S.view === 'import') renderView();
+  });
+}
+
+function showImportReport(r) {
+  const box = $('#import-report');
+  if (!box) { toast(`导入完成：成功 ${r.imported}，跳过 ${r.skipped}，失败 ${r.failed}`, r.failed ? 'err' : 'ok'); return; }
+  clear(box);
+  box.append(h('div', { class: 'card mt16' }, [
+    h('h3', { text: '导入结果' }),
+    h('div', { class: 'grid c4 mt12' }, [
+      statCard('成功导入', fmt.num(r.imported), '张图片'),
+      statCard('带标注', fmt.num(r.with_labels), `${r.boxes} 个框`),
+      statCard('跳过', fmt.num(r.skipped), '重复/非法'),
+      statCard('失败', fmt.num(r.failed), '校验不通过'),
+    ]),
+    r.classes_created?.length ? h('div', { class: 'row mt12' }, [
+      h('span', { class: 'small muted', text: '自动创建类别：' }),
+      ...r.classes_created.map((n) => h('span', { class: 'badge accent', text: n })),
+    ]) : null,
+    r.skipped_items?.length || r.failed_items?.length ? h('table', { class: 'mt12' }, [
+      h('thead', {}, [h('tr', {}, [h('th', { text: '文件' }), h('th', { text: '原因' })])]),
+      h('tbody', {}, [
+        ...(r.failed_items || []).map((it) => h('tr', {}, [h('td', { class: 'mono tiny', text: it.file }), h('td', {}, [h('span', { class: 'badge danger', text: it.reason })])])),
+        ...(r.skipped_items || []).map((it) => h('tr', {}, [h('td', { class: 'mono tiny', text: it.file }), h('td', {}, [h('span', { class: 'badge', text: it.reason })])])),
+      ]),
+    ]) : null,
+    h('div', { class: 'row mt12' }, [
+      h('button', { class: 'btn sm primary', text: '去标注 →', onclick: () => switchView('annotate') }),
+      r.imported === 0 ? h('span', { class: 'small muted', text: '没有新增图片，检查是否为重复文件' }) : null,
+    ]),
+  ]));
+  toast(`导入完成：成功 ${r.imported}，跳过 ${r.skipped}，失败 ${r.failed}`, r.failed ? 'err' : 'ok');
+}
+
+/* ================================================================ 标注 */
+function renderAnnotate(view) {
+  const leftPane = h('div', { class: 'pane left' }, [
+    h('div', { class: 'pane-head' }, [
+      h('span', { class: 'title', text: '图片' }),
+      h('span', { class: 'spacer' }),
+      h('span', { class: 'tiny muted', id: 'img-count', text: '' }),
+    ]),
+    h('div', { class: 'pane-head', style: { top: '38px' } }, [
+      selectInput({
+        options: [['all', '全部'], ['unlabeled', '未标注'], ['labeled', '已标注']],
+        value: S.imgList.filter.status,
+        onchange: (v) => { S.imgList.filter.status = v; S.imgList.page = 1; loadImageList(true); },
+        style: { height: '27px', width: '84px' },
+      }),
+      selectInput({
+        options: [['all', '全部划分'], ['unassigned', '未分配'], ['train', 'train'], ['val', 'val'], ['test', 'test']],
+        value: S.imgList.filter.split,
+        onchange: (v) => { S.imgList.filter.split = v; S.imgList.page = 1; loadImageList(true); },
+        style: { height: '27px', width: '92px' },
+      }),
+      h('input', {
+        type: 'text', placeholder: '搜索文件名', value: S.imgList.filter.keyword,
+        style: { height: '27px', width: '100px' },
+        onkeydown: (e) => {
+          if (e.key === 'Enter') { S.imgList.filter.keyword = e.target.value; S.imgList.page = 1; loadImageList(true); }
+        },
+      }),
+    ]),
+    h('div', { class: 'thumb-grid', id: 'thumb-grid' }),
+    h('div', { class: 'center', style: { padding: '0 10px 14px' } }, [
+      h('button', { class: 'btn sm ghost', id: 'load-more', text: '加载更多', onclick: () => { S.imgList.page += 1; loadImageList(false); } }),
+    ]),
+  ]);
+
+  const stage = h('div', { class: 'canvas-stage' }, [
+    h('canvas', { id: 'anno-canvas' }),
+    h('div', { class: 'canvas-hint', text: '拖拽画框 · 点击选中 · 拖手柄缩放 · 滚轮缩放 · 空格平移 · Delete 删除 · 1-9 切类别 · Ctrl+S 保存' }),
+  ]);
+
+  const bar = h('div', { class: 'canvas-bar' }, [
+    h('span', { id: 'anno-title', class: 'mono', text: '未选择图片' }),
+    h('span', { class: 'sep' }),
+    h('button', { class: 'btn', id: 'btn-prev', text: '← 上一张', onclick: () => navImage(-1) }),
+    h('button', { class: 'btn', id: 'btn-next', text: '下一张 →', onclick: () => navImage(1) }),
+    h('span', { class: 'sep' }),
+    h('button', { class: 'btn', text: '适应', onclick: () => S.annotator?.fit() }),
+    h('button', { class: 'btn', text: '－', onclick: () => S.annotator?.zoomBy(1 / 1.2) }),
+    h('button', { class: 'btn', text: '＋', onclick: () => S.annotator?.zoomBy(1.2) }),
+    h('span', { class: 'sep' }),
+    h('button', { class: 'btn', text: '撤销', onclick: () => S.annotator?.undo() }),
+    h('button', { class: 'btn', text: '清空', onclick: () => { S.annotator?.clearAll(); } }),
+    h('span', { class: 'sep' }),
+    h('span', { id: 'dirty-flag', class: 'badge', style: { display: 'none' }, text: '未保存' }),
+    h('span', { class: 'spacer', style: { flex: '1' } }),
+    h('button', { class: 'btn', id: 'btn-save', text: '保存 (Ctrl+S)', onclick: () => saveAnnotations(true) }),
+  ]);
+
+  const rightPane = h('div', { class: 'pane right' }, [
+    h('div', { class: 'pane-head' }, [h('span', { class: 'title', text: '类别（数字键切换）' })]),
+    h('div', { class: 'class-list', id: 'class-list' }),
+    h('div', { class: 'pane-head', style: { top: '0' } }, [
+      h('span', { class: 'title', text: '本图标注框' }),
+      h('span', { class: 'spacer' }),
+      h('span', { class: 'tiny muted', id: 'box-count', text: '0' }),
+    ]),
+    h('div', { id: 'box-list', style: { padding: '6px 8px' } }),
+  ]);
+
+  view.append(h('div', { class: 'annotator' }, [
+    leftPane,
+    h('div', { class: 'canvas-wrap' }, [bar, stage]),
+    rightPane,
+  ]));
+
+  // 初始化标注器
+  if (S.annotator) { S.annotator.destroy(); S.annotator = null; }
+  const canvas = $('#anno-canvas');
+  S.annotator = new Annotator(canvas, {
+    onChange: (dirty, boxCount, selected) => {
+      const flag = $('#dirty-flag');
+      if (flag) flag.style.display = dirty ? '' : 'none';
+      renderClassList();
+      renderBoxList(selected);
+    },
+  });
+  S.annotator.setClasses(S.classes);
+  renderClassList();
+
+  bindAnnotateKeys();
+  loadImageList(true);
+}
+
+function selectInput({ options, value, onchange, style }) {
+  const sel = h('select', { style: style || {} });
+  options.forEach(([v, l]) => {
+    const o = h('option', { value: v, text: l });
+    if (String(v) === String(value)) o.selected = true;
+    sel.appendChild(o);
+  });
+  sel.addEventListener('change', () => onchange(sel.value));
+  return sel;
+}
+
+async function loadImageList(reset) {
+  const f = S.imgList.filter;
+  if (reset) { S.imgList.items = []; S.imgList.page = 1; }
+  const qs = new URLSearchParams({
+    split: f.split, status: f.status, keyword: f.keyword,
+    page: String(S.imgList.page), page_size: '60',
+  });
+  try {
+    const res = await API.get(`/api/datasets/${S.dataset.id}/images?${qs}`);
+    S.imgList.total = res.total;
+    S.imgList.items = reset ? res.items : S.imgList.items.concat(res.items);
+    renderThumbs();
+    const cnt = $('#img-count');
+    if (cnt) cnt.textContent = `${S.imgList.items.length}/${res.total}`;
+    const more = $('#load-more');
+    if (more) more.style.display = S.imgList.items.length < res.total ? '' : 'none';
+    if (reset) {
+      if (res.items.length) openImage(res.items[0].id);
+      else { clearCanvas(); }
+    }
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function renderThumbs() {
+  const grid = $('#thumb-grid');
+  if (!grid) return;
+  clear(grid);
+  if (!S.imgList.items.length) {
+    grid.append(h('div', { class: 'empty small', style: { gridColumn: '1/-1' }, text: '没有符合条件的图片' }));
+    return;
+  }
+  S.imgList.items.forEach((it) => {
+    const active = S.currentImage && S.currentImage.id === it.id;
+    grid.append(h('div', {
+      class: `thumb ${active ? 'active' : ''}`, title: it.filename,
+      onclick: () => openImage(it.id),
+    }, [
+      h('img', { src: it.thumb_url, loading: 'lazy', alt: it.filename }),
+      it.box_count ? h('span', { class: 'dot', title: `${it.box_count} 个框` }) : null,
+      h('span', { class: 'tag', text: `${it.box_count}` }),
+    ]));
+  });
+}
+
+function clearCanvas() {
+  S.currentImage = null;
+  if (S.annotator) {
+    S.annotator.img = null;
+    S.annotator.boxes = [];
+    S.annotator.draw();
+  }
+  const t = $('#anno-title');
+  if (t) t.textContent = '未选择图片';
+  renderBoxList(-1);
+}
+
+async function openImage(id) {
+  if (S.annotator && S.annotator.dirty) {
+    const ok = await saveAnnotations(false);
+    if (!ok) return;
+  }
+  try {
+    const img = await API.get(`/api/images/${id}`);
+    S.currentImage = img;
+    S.annotator.load({
+      url: img.url,
+      width: img.width,
+      height: img.height,
+      boxes: img.annotations,
+      classes: S.classes,
+      activeClassId: S.annotator.activeClassId,
+    });
+    const t = $('#anno-title');
+    if (t) t.textContent = `${img.filename}  (${img.width}×${img.height})  ${img.index}/${img.total}`;
+    renderThumbs();
+    renderBoxList(-1);
+    const prev = $('#btn-prev'); const next = $('#btn-next');
+    if (prev) prev.disabled = !img.prev_id;
+    if (next) next.disabled = !img.next_id;
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function renderClassList() {
+  const box = $('#class-list');
+  if (!box) return;
+  clear(box);
+  if (!S.classes.length) {
+    box.append(h('div', { class: 'empty small', text: '先在概览里创建类别' }));
+    return;
+  }
+  S.classes.forEach((c, i) => {
+    const active = S.annotator && S.annotator.activeClassId === c.id;
+    box.append(h('div', {
+      class: `class-item ${active ? 'active' : ''}`,
+      onclick: () => { S.annotator.setActiveClass(c.id); renderClassList(); },
+    }, [
+      h('span', { class: 'swatch', style: { background: c.color } }),
+      h('span', { class: 'nm', text: c.name }),
+      i < 9 ? h('span', { class: 'key', text: String(i + 1) }) : null,
+      h('span', { class: 'hit', text: String(c.box_count ?? '') }),
+    ]));
+  });
+}
+
+function renderBoxList(selected) {
+  const box = $('#box-list');
+  if (!box) return;
+  clear(box);
+  const boxes = S.annotator ? S.annotator.boxes : [];
+  const cnt = $('#box-count');
+  if (cnt) cnt.textContent = String(boxes.length);
+  if (!boxes.length) {
+    box.append(h('div', { class: 'empty small', text: '暂无标注，拖拽画一个框' }));
+    return;
+  }
+  boxes.forEach((b, i) => {
+    const cls = S.classes.find((c) => c.id === b.classId) || { name: '?', color: '#999' };
+    box.append(h('div', {
+      class: `box-item ${i === selected ? 'active' : ''}`,
+      onclick: () => {
+        if (S.annotator) { S.annotator.selected = i; S.annotator.draw(); renderBoxList(i); }
+      },
+    }, [
+      h('span', { class: 'swatch', style: { background: cls.color } }),
+      h('span', { text: cls.name }),
+      h('span', { class: 'tiny muted', text: `${Math.round(b.w)}×${Math.round(b.h)}px` }),
+      h('span', {
+        class: 'del', text: '×', title: '删除',
+        onclick: (e) => {
+          e.stopPropagation();
+          if (S.annotator) { S.annotator.selected = i; S.annotator.deleteSelected(); }
+        },
+      }),
+    ]));
+  });
+}
+
+async function navImage(dir) {
+  if (!S.currentImage) return;
+  const id = dir < 0 ? S.currentImage.prev_id : S.currentImage.next_id;
+  if (id) await openImage(id);
+}
+
+async function saveAnnotations(showToast) {
+  if (!S.currentImage || !S.annotator) return true;
+  if (!S.annotator.dirty) { if (showToast) toast('没有需要保存的修改'); return true; }
+  try {
+    const boxes = S.annotator.getBoxes();
+    const img = await API.put(`/api/images/${S.currentImage.id}/annotations`, { boxes });
+    S.currentImage = img;
+    S.annotator.markSaved();
+    // 同步缩略图状态
+    const item = S.imgList.items.find((i) => i.id === img.id);
+    if (item) { item.status = img.status; item.box_count = img.annotations.length; }
+    renderThumbs();
+    renderBoxList(S.annotator.selected);
+    if (showToast) toast(`已保存 ${boxes.length} 个标注框`, 'ok');
+    return true;
+  } catch (e) {
+    toast(e.message, 'err');
+    return false;
+  }
+}
+
+function bindAnnotateKeys() {
+  const handler = (e) => {
+    const tag = (e.target.tagName || '').toLowerCase();
+    if (['input', 'textarea', 'select'].includes(tag)) return;
+    if (S.view !== 'annotate') return;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault(); saveAnnotations(true); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      e.preventDefault(); S.annotator?.undo(); return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault(); S.annotator?.deleteSelected(); return;
+    }
+    if (e.key === 'Escape') { if (S.annotator) { S.annotator.selected = -1; S.annotator.draw(); renderBoxList(-1); } return; }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); navImage(-1); return; }
+    if (e.key === 'ArrowRight') { e.preventDefault(); navImage(1); return; }
+    if (/^[1-9]$/.test(e.key)) {
+      const c = S.classes[Number(e.key) - 1];
+      if (c) { S.annotator.setActiveClass(c.id); renderClassList(); }
+    }
+  };
+  // 只注册一次
+  if (!window.__annoKeysBound) { window.addEventListener('keydown', handler); window.__annoKeysBound = true; }
+}
+
+async function confirmDiscard() {
+  return confirmDialog('有未保存的标注', '当前图片的标注还没保存，切换将丢失修改。确定继续？', true);
+}
+
+/* ================================================================ 划分 */
+async function renderSplit(view) {
+  let counts = {};
+  try { counts = await API.get(`/api/datasets/${S.dataset.id}/split`); } catch (_) { counts = {}; }
+
+  const total = Object.values(counts).reduce((a, b) => a + b, 0) || 0;
+  const mk = (key, label, val) => {
+    const input = h('input', { type: 'number', min: 0, max: 1, step: 0.05, value: val, 'data-ratio': key });
+    return h('div', { class: 'field' }, [h('label', { text: label }), input]);
+  };
+  const seed = h('input', { type: 'number', value: 42, min: 0 });
+  const clearExisting = h('input', { type: 'checkbox' });
+
+  const presetRow = h('div', { class: 'row' }, [
+    h('span', { class: 'small muted', text: '常用比例：' }),
+    ...[['7 / 2 / 1', [0.7, 0.2, 0.1]], ['8 / 1 / 1', [0.8, 0.1, 0.1]], ['9 / 1 / 0', [0.9, 0.1, 0]]].map(([label, r]) => h('button', {
+      class: 'btn sm', text: label,
+      onclick: () => {
+        const inputs = $$('[data-ratio]');
+        inputs.forEach((inp, i) => { inp.value = r[i]; });
+      },
+    })),
+  ]);
+
+  view.append(
+    h('div', { class: 'card' }, [
+      h('h3', { text: '数据集划分' }),
+      h('div', { class: 'hint', text: '按比例随机分配到 train / val / test，固定 seed 可复现。训练前必须先完成划分。' }),
+      h('div', { class: 'grid c3' }, [mk('train', 'train 比例', 0.7), mk('val', 'val 比例', 0.2), mk('test', 'test 比例', 0.1)]),
+      h('div', { class: 'grid c3 mt12' }, [
+        h('div', { class: 'field' }, [h('label', { text: '随机种子 seed' }), seed]),
+        h('div', { class: 'field' }, [h('label', { text: '重新划分' }), h('label', { class: 'check', style: { height: '33px' } }, [clearExisting, '清空已有分配，全部重排'])]),
+      ]),
+      presetRow,
+      h('div', { class: 'row mt12' }, [
+        h('button', {
+          class: 'btn primary', text: '执行划分',
+          onclick: async (e) => {
+            const r = {};
+            $$('[data-ratio]').forEach((inp) => { r[inp.dataset.ratio] = Number(inp.value); });
+            const sum = r.train + r.val + r.test;
+            if (Math.abs(sum - 1) > 1e-6) { toast(`比例之和必须为 1，当前 ${sum.toFixed(2)}`, 'err'); return; }
+            e.target.disabled = true;
+            try {
+              const res = await API.post(`/api/datasets/${S.dataset.id}/split`, {
+                train: r.train, val: r.val, test: r.test,
+                seed: Number(seed.value) || 0, clear_existing: clearExisting.checked,
+              });
+              toast(`${res.message}：train ${res.counts.train} / val ${res.counts.val} / test ${res.counts.test}`, 'ok');
+              await reloadDatasetMeta();
+              renderView();
+            } catch (err) { toast(err.message, 'err'); } finally { e.target.disabled = false; }
+          },
+        }),
+      ]),
+    ]),
+    h('div', { class: 'card' }, [
+      h('h3', { text: '当前分布' }),
+      h('div', { class: 'grid c4 mt12' }, [
+        statCard('train', counts.train ?? 0, total ? fmt.pct((counts.train || 0) / total) : ''),
+        statCard('val', counts.val ?? 0, total ? fmt.pct((counts.val || 0) / total) : ''),
+        statCard('test', counts.test ?? 0, total ? fmt.pct((counts.test || 0) / total) : ''),
+        statCard('未分配', counts.unassigned ?? 0, ''),
+      ]),
+      splitBar(counts, total),
+    ]),
+    h('div', { class: 'card' }, [
+      h('div', { class: 'row between' }, [
+        h('div', {}, [h('h3', { text: 'data.yaml 预览' }), h('div', { class: 'hint', text: '训练时 ultralytics 实际读取的配置文件，类别索引即此处的 names 顺序。' })]),
+        h('button', {
+          class: 'btn sm', text: '刷新',
+          onclick: async (e) => {
+            e.target.disabled = true;
+            try {
+              const r = await API.get(`/api/datasets/${S.dataset.id}/yaml`);
+              $('#yaml-box').textContent = r.content;
+              toast(`已生成：${JSON.stringify(r.counts)}`, 'ok');
+            } catch (err) { toast(err.message, 'err'); } finally { e.target.disabled = false; }
+          },
+        }),
+      ]),
+      h('pre', { id: 'yaml-box', class: 'log', style: { height: '200px', marginTop: '10px' }, text: '点击「刷新」生成/查看 data.yaml' }),
+    ]),
+  );
+
+  // 自动预取一次 data.yaml（未划分时会失败，保持占位提示即可）
+  try {
+    const r = await API.get(`/api/datasets/${S.dataset.id}/yaml`);
+    const box = $('#yaml-box');
+    if (box) box.textContent = r.content;
+  } catch (_) { /* 忽略 */ }
+}
+
+function splitBar(counts, total) {
+  const parts = [['train', '#2f6fed'], ['val', '#12a150'], ['test', '#b3690a'], ['unassigned', '#c3cad6']];
+  const bar = h('div', { style: { display: 'flex', height: '10px', borderRadius: '999px', overflow: 'hidden', marginTop: '14px', background: '#eef1f6' } });
+  parts.forEach(([k, color]) => {
+    const n = counts[k] || 0;
+    if (!n || !total) return;
+    bar.append(h('i', { style: { width: `${(n / total) * 100}%`, background: color }, title: `${k}: ${n}` }));
+  });
+  const legend = h('div', { class: 'legend' }, parts.map(([k, color]) => h('span', {}, [
+    h('i', { style: { background: color } }), `${k} ${counts[k] || 0}`,
+  ])));
+  return h('div', {}, [bar, legend]);
+}
+
+/* ================================================================ 训练 */
+async function renderTrain(view) {
+  const dp = S.info?.default_train_params || {};
+  const models = S.info?.models || ['yolo11n.pt'];
+  const device = S.info?.device || {};
+
+  const modelSel = selectInput({
+    options: models.map((m) => [m, m]),
+    value: dp.model || models[0],
+    onchange: () => {},
+  });
+  modelSel.dataset.k = 'model';
+
+  const optSel = selectInput({
+    options: [['auto', 'auto'], ['SGD', 'SGD'], ['AdamW', 'AdamW']],
+    value: dp.optimizer || 'auto',
+  });
+  optSel.dataset.k = 'optimizer';
+
+  const field = (label, input, tip) => h('div', { class: 'field' }, [
+    h('label', { text: label }), input, tip ? h('div', { class: 'tip', text: tip }) : null,
+  ]);
+  const num = (k, val, min, max, step = 1) => h('input', { type: 'number', 'data-k': k, value: val, min, max, step });
+
+  const deviceSel = selectInput({
+    options: [['auto', '自动'], ['cpu', 'CPU'], ['0', 'GPU 0']],
+    value: dp.device || 'auto',
+  });
+  deviceSel.dataset.k = 'device';
+
+  const augBox = h('div', { class: 'grid c3' }, [
+    field('mosaic', num('mosaic', dp.mosaic, 0, 1, 0.1)),
+    field('degrees', num('degrees', dp.degrees, 0, 180, 1)),
+    field('translate', num('translate', dp.translate, 0, 1, 0.05)),
+    field('scale', num('scale', dp.scale, 0, 1, 0.05)),
+    field('fliplr', num('fliplr', dp.fliplr, 0, 1, 0.1)),
+    field('flipud', num('flipud', dp.flipud, 0, 1, 0.1)),
+  ]);
+
+  const advBtn = h('button', {
+    class: 'btn sm ghost', text: '高级参数 ▾',
+  });
+
+  const form = h('div', { class: 'card' }, [
+    h('h3', { text: '训练配置' }),
+    h('div', { class: 'hint', text: '参数会随任务一起存档，可在任务详情里复查与复用。' }),
+    h('div', { class: 'grid c2' }, [
+      field('基础模型', modelSel, 'yolo11n/s/m 体积递增；.yaml 为随机初始化（离线可用）'),
+      field('设备', deviceSel, device.cuda_available ? `检测到 ${device.gpu}` : '当前 torch 为 CPU 版'),
+      field('epochs', num('epochs', dp.epochs, 1, 1000)),
+      field('imgsz', num('imgsz', dp.imgsz, 64, 2048, 32)),
+      field('batch', num('batch', dp.batch, 1, 512)),
+      field('optimizer', optSel),
+      field('lr0', num('lr0', dp.lr0, 0.0001, 1, 0.001)),
+      field('patience', num('patience', dp.patience, 0, 1000), '多少轮无提升则早停'),
+    ]),
+    h('div', { class: 'row mt12' }, [
+      advBtn,
+      h('span', { class: 'spacer' }),
+      h('label', { class: 'check' }, [h('input', { type: 'checkbox', 'data-k': 'amp', checked: dp.amp }), 'AMP 混合精度']),
+      h('label', { class: 'check' }, [h('input', { type: 'checkbox', 'data-k': 'cache', checked: dp.cache }), 'cache 缓存']),
+    ]),
+    h('div', { class: 'hidden mt12', id: 'aug-box' }, [
+      augBox,
+      h('div', { class: 'tip mt8', text: '小数据集（<100 张）建议 mosaic=0、scale=0.4，冷启动至少 100 epoch，收敛明显更快。' }),
+    ]),
+    h('div', { class: 'row mt16' }, [
+      h('button', {
+        class: 'btn primary', text: '开始训练',
+        onclick: async (e) => {
+          const params = collectTrainParams();
+          e.target.disabled = true;
+          try {
+            const job = await API.post('/api/jobs', { dataset_id: S.dataset.id, params });
+            toast(`任务已创建：#${job.id}`, 'ok');
+            S.jobId = job.id; S.jobDetailTab = 'log';
+            renderView();
+          } catch (err) { toast(err.message, 'err'); } finally { e.target.disabled = false; }
+        },
+      }),
+      h('span', { class: 'small muted', text: '训练前会自动按当前标注重建 yolo/ 目录与 data.yaml' }),
+    ]),
+  ]);
+
+  const listBox = h('div', { id: 'job-list', class: 'card', style: { padding: '0', overflow: 'hidden' } });
+  view.append(h('div', { class: 'grid', style: { gridTemplateColumns: '1.15fr 1fr', alignItems: 'start' } }, [form, listBox]));
+
+  // 让高级参数按钮真正控制同级的容器
+  advBtn.onclick = () => { $('#aug-box').classList.toggle('hidden'); };
+
+  const detailHost = h('div', { id: 'job-detail-host' });
+  view.append(detailHost);
+
+  await refreshJobList();
+  if (S.jobId) await renderJobDetail();
+}
+
+function collectTrainParams() {
+  const params = {};
+  $$('[data-k]').forEach((el) => {
+    const k = el.dataset.k;
+    if (el.type === 'checkbox') params[k] = el.checked;
+    else if (el.type === 'number' || el.type === 'range') {
+      const v = Number(el.value);
+      if (!Number.isNaN(v)) params[k] = v;
+    } else if (el.value !== '') params[k] = el.value;
+  });
+  return params;
+}
+
+async function refreshJobList() {
+  const box = $('#job-list');
+  if (!box) return;
+  let jobs = [];
+  try { jobs = (await API.get(`/api/jobs?dataset_id=${S.dataset.id}`)).items || []; } catch (_) { jobs = []; }
+  clear(box);
+  box.append(h('div', { class: 'row between', style: { padding: '12px 14px', borderBottom: '1px solid var(--border)' } }, [
+    h('h3', { text: '训练任务' }),
+    h('button', { class: 'btn sm ghost', text: '刷新', onclick: () => refreshJobList() }),
+  ]));
+  if (!jobs.length) {
+    box.append(h('div', { class: 'empty small', text: '还没有训练任务' }));
+    return;
+  }
+  const statusMap = {
+    running: ['accent', '训练中'], succeeded: ['ok', '已完成'], failed: ['danger', '失败'],
+    cancelled: ['warn', '已取消'], pending: ['', '排队中'],
+  };
+  jobs.forEach((j) => {
+    const [cls, label] = statusMap[j.status] || ['', j.status];
+    box.append(h('div', {
+      class: `job-item ${S.jobId === j.id ? 'active' : ''}`,
+      onclick: () => { S.jobId = j.id; refreshJobList(); renderJobDetail(); },
+    }, [
+      h('div', { class: 'top' }, [
+        h('span', { class: 'badge accent', text: `#${j.id}` }),
+        h('span', { class: 'nm', text: j.name }),
+        h('span', { class: 'spacer', style: { flex: '1' } }),
+        h('span', { class: `badge ${cls}`, text: label }),
+      ]),
+      h('div', { class: 'meta' }, [
+        h('span', { text: j.model }),
+        h('span', { text: `${j.current_epoch || 0}/${j.total_epochs} epoch` }),
+        j.best_map != null ? h('span', { text: `best mAP50-95 ${Number(j.best_map).toFixed(3)}` }) : null,
+        h('span', { text: j.created_at }),
+      ]),
+      j.status === 'running' ? h('div', { class: 'progress', style: { marginTop: '8px' } }, [h('i', { style: { width: `${Math.round((j.progress || 0) * 100)}%` } })]) : null,
+    ]));
+  });
+}
+
+async function renderJobDetail() {
+  const host = $('#job-detail-host');
+  if (!host) return;
+  clear(host);
+  if (!S.jobId) return;
+
+  let job;
+  try { job = await API.get(`/api/jobs/${S.jobId}`); } catch (e) { host.append(h('div', { class: 'card', text: e.message })); return; }
+
+  const tabs = [['log', '日志'], ['metrics', '指标曲线'], ['predict', '结果预览']];
+  const tabBar = h('div', { class: 'tabs', style: { padding: '0', borderBottom: '1px solid var(--border)', marginBottom: '12px' } },
+    tabs.map(([k, l]) => h('button', {
+      class: `tab ${S.jobDetailTab === k ? 'active' : ''}`, text: l,
+      onclick: () => { S.jobDetailTab = k; renderJobDetail(); },
+    })));
+
+  const statusMap = {
+    running: ['accent', '训练中'], succeeded: ['ok', '已完成'], failed: ['danger', '失败'],
+    cancelled: ['warn', '已取消'], pending: ['', '排队中'],
+  };
+  const [cls, label] = statusMap[job.status] || ['', job.status];
+
+  const head = h('div', { class: 'row between', style: { marginBottom: '10px' } }, [
+    h('div', { class: 'row' }, [
+      h('span', { class: 'badge accent', text: `#${job.id}` }),
+      h('h3', { text: job.name }),
+      h('span', { class: `badge ${cls}`, text: label }),
+      h('span', { class: 'small muted', text: `${job.model} · ${job.current_epoch}/${job.total_epochs} epoch · ${job.params?.imgsz}px · batch ${job.params?.batch}` }),
+    ]),
+    h('div', { class: 'row' }, [
+      job.has_model ? h('button', { class: 'btn sm', text: '下载 best.pt', onclick: () => window.open(job.download_url, '_blank') }) : null,
+      job.status === 'running' || job.status === 'pending'
+        ? h('button', { class: 'btn sm danger', text: '取消', onclick: () => cancelJob(job.id) })
+        : h('button', { class: 'btn sm', text: '重新训练', onclick: () => relaunch(job.id) }),
+      h('button', { class: 'btn sm ghost', text: '删除', onclick: () => removeJob(job.id) }),
+      h('button', { class: 'btn sm ghost', text: '收起', onclick: () => { S.jobId = null; renderJobDetail(); refreshJobList(); } }),
+    ]),
+  ]);
+
+  const body = h('div');
+  host.append(h('div', { class: 'card mt16' }, [
+    head,
+    job.status === 'running' ? h('div', { class: 'progress', style: { marginBottom: '10px' } }, [h('i', { style: { width: `${Math.round((job.progress || 0) * 100)}%` } })]) : null,
+    job.error ? h('div', { class: 'badge danger mb12', text: job.error.split('\n')[0] }) : null,
+    tabBar,
+    body,
+  ]));
+
+  if (S.jobDetailTab === 'log') renderJobLog(body, job);
+  else if (S.jobDetailTab === 'metrics') await renderJobMetrics(body, job);
+  else await renderJobPredict(body, job);
+
+  // 运行中自动刷新
+  if (job.status === 'running' || job.status === 'pending') {
+    startPolling(async () => {
+      await refreshJobList();
+      if (S.jobId === job.id) await renderJobDetail();
+    }, 2500);
+  }
+}
+
+function renderJobLog(body, job) {
+  const pre = h('pre', { class: 'log', id: 'job-log', text: '加载日志…' });
+  body.append(pre);
+  const load = async () => {
+    try {
+      const r = await API.get(`/api/jobs/${job.id}/log?max_bytes=120000`);
+      const atBottom = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 40;
+      pre.textContent = r.content || '（暂无日志输出）';
+      if (atBottom) pre.scrollTop = pre.scrollHeight;
+    } catch (e) { pre.textContent = e.message; }
+  };
+  load();
+  if (job.status === 'running') {
+    const t = setInterval(() => {
+      if (!$('#job-log')) { clearInterval(t); return; }
+      load();
+    }, 2500);
+  }
+}
+
+async function renderJobMetrics(body, job) {
+  const box = h('div', { text: '加载指标…' });
+  body.append(box);
+  let m;
+  try { m = await API.get(`/api/jobs/${job.id}/metrics`); } catch (e) { box.textContent = e.message; return; }
+  clear(box);
+  if (!m.available) {
+    box.append(h('div', { class: 'empty small', text: m.reason || '暂无指标' }));
+    return;
+  }
+
+  const c = m.curves || {};
+  const mkChart = (title, series, height = 200) => {
+    const canvas = h('canvas');
+    const wrap = h('div', { class: 'chart-box', style: { height: `${height}px` } }, [canvas]);
+    requestAnimationFrame(() => Chart.draw(canvas, series, { height, dots: series[0]?.data?.length <= 20, xLabels: m.epochs.map(String) }));
+    const legend = h('div', { class: 'legend' }, series.map((s) => h('span', {}, [h('i', { style: { background: s.color } }), s.name])));
+    return h('div', { class: 'card' }, [h('h3', { text: title, style: { fontSize: '13px', marginBottom: '8px' } }), wrap, legend]);
+  };
+
+  const lossSeries = [
+    c.train_box_loss ? { name: 'train/box_loss', color: '#2f6fed', data: c.train_box_loss } : null,
+    c.train_cls_loss ? { name: 'train/cls_loss', color: '#7b5cf0', data: c.train_cls_loss } : null,
+    c.train_dfl_loss ? { name: 'train/dfl_loss', color: '#12a594', data: c.train_dfl_loss } : null,
+  ].filter(Boolean);
+  const metricSeries = [
+    c.mAP50 ? { name: 'mAP50', color: '#12a150', data: c.mAP50 } : null,
+    c.mAP50_95 ? { name: 'mAP50-95', color: '#2f6fed', data: c.mAP50_95 } : null,
+    c.precision ? { name: 'precision', color: '#b3690a', data: c.precision } : null,
+    c.recall ? { name: 'recall', color: '#d93843', data: c.recall } : null,
+  ].filter(Boolean);
+
+  box.append(
+    h('div', { class: 'grid c2' }, [
+      lossSeries.length ? mkChart('训练损失', lossSeries) : h('div', { class: 'card small muted', text: '无损失曲线' }),
+      metricSeries.length ? mkChart('验证指标', metricSeries) : h('div', { class: 'card small muted', text: '无验证指标' }),
+    ]),
+    h('div', { class: 'card mt16' }, [
+      h('h3', { text: `最后一轮指标（epoch ${m.total_epochs}）` }),
+      h('div', { class: 'grid c4 mt12' }, [
+        statCard('mAP50-95', (m.last['metrics/mAP50-95(B)'] ?? m.last['metrics/mAP50-95'] ?? 0).toFixed(3), ''),
+        statCard('mAP50', (m.last['metrics/mAP50(B)'] ?? m.last['metrics/mAP50'] ?? 0).toFixed(3), ''),
+        statCard('precision', (m.last['metrics/precision(B)'] ?? 0).toFixed(3), ''),
+        statCard('recall', (m.last['metrics/recall(B)'] ?? 0).toFixed(3), ''),
+      ]),
+      h('div', { class: 'hint mt12', text: `最佳 mAP50-95：${m.best_mAP50_95} · 共 ${m.total_epochs} 轮 · 原始 results.csv 位于任务目录 run/ 下` }),
+    ]),
+  );
+}
+
+async function renderJobPredict(body, job) {
+  if (!job.has_model) {
+    body.append(h('div', { class: 'empty small', text: '训练尚未产出 best.pt，无法预览' }));
+    return;
+  }
+  if (!S.imgList.items.length) {
+    try {
+      const res = await API.get(`/api/datasets/${S.dataset.id}/images?page=1&page_size=60`);
+      S.imgList.items = res.items || [];
+      S.imgList.total = res.total;
+    } catch (_) { /* 忽略 */ }
+  }
+  const imgSel = h('select', { style: { maxWidth: '340px' } });
+  S.imgList.items.forEach((it) => {
+    imgSel.append(h('option', { value: String(it.id), text: it.filename }));
+  });
+  const confInput = h('input', { type: 'number', value: 0.25, step: 0.05, min: 0.01, max: 1, style: { width: '80px' } });
+  const stage = h('div', { class: 'preview-stage' }, h('div', { class: 'small', style: { color: '#8e9aab' }, text: '选择图片后点击「运行推理」' }));
+  const infoBox = h('div');
+
+  const run = async () => {
+    const imageId = Number(imgSel.value);
+    if (!imageId) { toast('数据集里没有图片', 'err'); return; }
+    stage.textContent = '推理中…';
+    try {
+      const r = await API.post(`/api/jobs/${job.id}/predict`, {
+        image_id: imageId, conf: Number(confInput.value) || 0.25, iou: 0.45, imgsz: job.params?.imgsz || 640,
+      });
+      clear(stage);
+      if (r.preview_url) stage.append(h('img', { src: `${r.preview_url}?t=${Date.now()}` }));
+      else stage.append(h('div', { class: 'small muted', text: '预览图生成失败，但检测结果如下' }));
+      clear(infoBox);
+      infoBox.append(
+        h('div', { class: 'row' }, [
+          h('span', { class: 'badge accent', text: `${r.count} 个目标` }),
+          h('span', { class: 'tiny muted', text: `${r.elapsed_ms} ms` }),
+          r.compare ? h('span', { class: 'badge ok', text: `TP ${r.compare.tp}` }) : null,
+          r.compare ? h('span', { class: 'badge danger', text: `FP ${r.compare.fp} FN ${r.compare.fn}` }) : null,
+        ]),
+        h('table', { class: 'mt8' }, [
+          h('thead', {}, [h('tr', {}, [h('th', { text: '类别' }), h('th', { class: 'num', text: '置信度' }), h('th', { class: 'num', text: '中心' }), h('th', { class: 'num', text: '尺寸' })])]),
+          h('tbody', {}, r.detections.length ? r.detections.map((d) => h('tr', {}, [
+            h('td', { text: d.class_name }),
+            h('td', { class: 'num', text: d.conf.toFixed(3) }),
+            h('td', { class: 'num', text: `${d.xc.toFixed(3)}, ${d.yc.toFixed(3)}` }),
+            h('td', { class: 'num', text: `${d.w.toFixed(3)}×${d.h.toFixed(3)}` }),
+          ])) : h('tr', {}, [h('td', { colspan: 4, class: 'muted small', text: '未检测到目标' })])),
+        ]),
+      );
+    } catch (e) { stage.textContent = e.message; }
+  };
+
+  body.append(h('div', { class: 'row mb12' }, [
+    h('span', { class: 'small muted', text: '数据集图片：' }),
+    imgSel,
+    h('span', { class: 'small muted', text: 'conf' }),
+    confInput,
+    h('button', { class: 'btn sm primary', text: '运行推理', onclick: run }),
+    h('span', { class: 'small muted', text: '红色框为模型预测，可与右侧统计对比人工标注' }),
+  ]));
+  body.append(h('div', { class: 'preview-wrap' }, [stage, infoBox]));
+
+  // 支持 #...&auto=1 直接跑一次推理（便于分享/演示，非必需）
+  if (S.autoRun) { S.autoRun = false; setTimeout(run, 250); }
+}
+
+async function cancelJob(id) {
+  try { await API.post(`/api/jobs/${id}/cancel`); toast('已取消', 'ok'); await refreshJobList(); await renderJobDetail(); } catch (e) { toast(e.message, 'err'); }
+}
+
+async function relaunch(id) {
+  try { await API.post(`/api/jobs/${id}/launch`); toast('已重新启动', 'ok'); await refreshJobList(); await renderJobDetail(); } catch (e) { toast(e.message, 'err'); }
+}
+
+async function removeJob(id) {
+  const ok = await confirmDialog('删除任务', '将删除该任务的日志、权重与指标，不可恢复。', true);
+  if (!ok) return;
+  try {
+    await API.del(`/api/jobs/${id}`);
+    if (S.jobId === id) S.jobId = null;
+    await refreshJobList(); await renderJobDetail();
+    toast('已删除', 'ok');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+function startPolling(fn, ms) {
+  stopPolling();
+  S.pollTimer = setInterval(async () => {
+    try { await fn(); } catch (_) { /* 忽略轮询错误 */ }
+  }, ms);
+}
+function stopPolling() { if (S.pollTimer) { clearInterval(S.pollTimer); S.pollTimer = null; } }
+
+/* ================================================================ 模型推理 */
+let _runBusy = false;
+
+async function renderRun(view) {
+  let models = [];
+  try { models = (await API.get('/api/models')).items || []; } catch (e) { toast(e.message, 'err'); }
+  S.models = models;
+  clear(view);
+
+  if (!models.length) {
+    view.append(h('div', { class: 'card empty' }, [
+      h('b', { text: '还没有可运行的模型' }),
+      h('div', { text: '先在「训练」页完成一次成功训练，产出 best.pt 后可在这里批量运行。' }),
+      h('button', { class: 'btn primary mt12', text: '去训练 →', onclick: () => switchView('train') }),
+    ]));
+    return;
+  }
+
+  const current = models.find((m) => m.job_id === S.modelJobId) || models[0];
+  S.modelJobId = current.job_id;
+
+  const modelCard = h('div', { class: 'card' }, [
+    h('div', { class: 'row between' }, [
+      h('div', {}, [
+        h('h3', { text: '运行哪个模型' }),
+        h('div', { class: 'hint', text: '这里列出所有训练成功且权重仍在的模型；切换后即可用它跑数据。' }),
+      ]),
+      h('button', { class: 'btn sm ghost', text: '刷新列表', onclick: () => renderView() }),
+    ]),
+    h('div', { class: 'row' }, [
+      selectInput({
+        options: models.map((m) => [
+          String(m.job_id),
+          `#${m.job_id} · ${m.name} · ${m.dataset_name} · mAP50-95 ${m.best_map != null ? Number(m.best_map).toFixed(3) : '-'}`,
+        ]),
+        value: String(current.job_id),
+        onchange: (v) => { S.modelJobId = Number(v); S.lastRun = null; renderView(); },
+        style: { maxWidth: '520px' },
+      }),
+      h('a', { class: 'btn sm', href: current.download_url, download: '', text: '下载 best.pt' }),
+    ]),
+    h('div', { class: 'row mt12' }, [
+      ...current.classes.map((c) => h('span', { class: 'badge accent', text: c })),
+      h('span', { class: 'badge', text: `${current.size_mb} MB` }),
+      h('span', { class: 'badge', text: `${current.epochs} epoch` }),
+      h('span', { class: 'tiny muted', text: `训练完成于 ${current.finished_at || '-'}` }),
+    ]),
+  ]);
+
+  // 通用参数
+  const confInput = h('input', { type: 'number', value: 0.25, step: 0.05, min: 0.01, max: 1, style: { width: '84px' } });
+  const iouInput = h('input', { type: 'number', value: 0.45, step: 0.05, min: 0.05, max: 1, style: { width: '84px' } });
+  const imgszInput = h('input', { type: 'number', value: 640, step: 32, min: 64, max: 2048, style: { width: '90px' } });
+
+  const paramRow = h('div', { class: 'row' }, [
+    h('span', { class: 'small muted', text: 'conf' }), confInput,
+    h('span', { class: 'small muted', text: 'iou' }), iouInput,
+    h('span', { class: 'small muted', text: 'imgsz' }), imgszInput,
+    h('span', { class: 'tip', text: '阈值越低召回越高、误检也越多' }),
+  ]);
+
+  const body = h('div');
+  const resultBox = h('div');
+
+  const seg = h('div', { class: 'seg' }, [
+    ...[['dataset', '数据集图片'], ['upload', '上传图片'], ['video', '视频']].map(([k, label]) =>
+      h('button', {
+        class: S.runSource === k ? 'active' : '', text: label,
+        onclick: (e) => {
+          S.runSource = k;
+          $$('.seg button', seg).forEach((b) => b.classList.remove('active'));
+          e.target.classList.add('active');
+          renderSourceBody();
+        },
+      })),
+  ]);
+
+  const runCard = h('div', { class: 'card', style: { position: 'relative' } }, [
+    h('div', { class: 'row between' }, [
+      h('div', {}, [h('h3', { text: '选择数据来源并运行' })]),
+      seg,
+    ]),
+    h('div', { class: 'mt12' }, [paramRow]),
+    h('div', { class: 'mt12' }, [body]),
+  ]);
+
+  function busy(flag, text) {
+    _runBusy = flag;
+    let mask = $('#run-busy');
+    if (flag) {
+      if (!mask) {
+        mask = h('div', { class: 'busy-mask', id: 'run-busy' }, [
+          h('div', { class: 'row' }, [
+            h('span', { class: 'badge accent', text: text || '推理中…' }),
+          ]),
+        ]);
+        runCard.append(mask);
+      } else {
+        mask.firstChild.firstChild.textContent = text || '推理中…';
+      }
+    } else if (mask) mask.remove();
+  }
+
+  function renderSourceBody() {
+    clear(body);
+    if (S.runSource === 'dataset') {
+      const splitSel = selectInput({
+        options: [['all', '全部'], ['val', 'val'], ['train', 'train'], ['test', 'test'], ['unassigned', '未分配']],
+        value: 'val',
+        style: { width: '120px' },
+      });
+      const limitSel = selectInput({
+        options: [['12', '12 张'], ['24', '24 张'], ['48', '48 张'], ['100', '100 张'], ['200', '200 张']],
+        value: '24',
+        style: { width: '120px' },
+      });
+      body.append(h('div', { class: 'row' }, [
+        h('span', { class: 'small muted', text: '划分' }), splitSel,
+        h('span', { class: 'small muted', text: '数量' }), limitSel,
+        h('button', {
+          class: 'btn primary', text: '在数据集上运行',
+          onclick: async () => {
+            busy(true, '正在批量推理…');
+            try {
+              const r = await API.post(`/api/models/${S.modelJobId}/run/images`, {
+                split: splitSel.value, limit: Number(limitSel.value),
+                conf: Number(confInput.value) || 0.25, iou: Number(iouInput.value) || 0.45,
+                imgsz: Number(imgszInput.value) || 640,
+              });
+              showRunResult(r);
+            } catch (e) { toast(e.message, 'err'); }
+            busy(false);
+          },
+        }),
+        h('span', { class: 'tip', text: '默认跑 val 集，并自动与人工标注对比 TP/FP/FN' }),
+      ]));
+    } else if (S.runSource === 'upload') {
+      const zone = dropzone('拖入若干图片，或点击选择', '支持 jpg/png/bmp/webp，单次最多 200 张', (files) => runUploads(files));
+      body.append(h('div', { class: 'field' }, [zone]));
+    } else {
+      const input = h('input', { type: 'file', accept: 'video/*', style: { display: 'none' } });
+      const strideSel = selectInput({
+        options: [['1', '每帧'], ['2', '每 2 帧'], ['3', '每 3 帧'], ['5', '每 5 帧']],
+        value: '1',
+        style: { width: '120px' },
+      });
+      const maxSel = selectInput({
+        options: [['300', '≤300 帧'], ['600', '≤600 帧'], ['1200', '≤1200 帧']],
+        value: '300',
+        style: { width: '120px' },
+      });
+      const zone = h('div', { class: 'dropzone' }, [
+        h('div', { class: 'big', text: '拖入视频文件，或点击选择' }),
+        h('div', { class: 'small', text: 'mp4/avi/mov/mkv，≤300MB；超过 30 秒建议跳帧或改用 predict.py' }),
+        input,
+      ]);
+      input.addEventListener('change', () => { if (input.files[0]) runVideo(input.files[0]); input.value = ''; });
+      zone.addEventListener('click', () => input.click());
+      zone.addEventListener('dragover', (e) => { e.preventDefault(); zone.classList.add('over'); });
+      zone.addEventListener('dragleave', () => zone.classList.remove('over'));
+      zone.addEventListener('drop', (e) => {
+        e.preventDefault(); zone.classList.remove('over');
+        if (e.dataTransfer.files[0]) runVideo(e.dataTransfer.files[0]);
+      });
+      body.append(
+        h('div', { class: 'row mb8' }, [
+          h('span', { class: 'small muted', text: '跳帧' }), strideSel,
+          h('span', { class: 'small muted', text: '最多帧数' }), maxSel,
+        ]),
+        zone,
+      );
+      // 供 runVideo 读取
+      S._videoOpts = { stride: strideSel, max: maxSel };
+    }
+  }
+
+  function currentOpts() {
+    return {
+      conf: Number(confInput.value) || 0.25,
+      iou: Number(iouInput.value) || 0.45,
+      imgsz: Number(imgszInput.value) || 640,
+    };
+  }
+
+  async function runUploads(files) {
+    const fd = new FormData();
+    files.forEach((f) => fd.append('files', f));
+    const o = currentOpts();
+    busy(true, `正在推理 ${files.length} 张…`);
+    try {
+      const r = await API.form(`/api/models/${S.modelJobId}/run/upload?conf=${o.conf}&iou=${o.iou}&imgsz=${o.imgsz}`, fd);
+      showRunResult(r);
+    } catch (e) { toast(e.message, 'err'); }
+    busy(false);
+  }
+
+  async function runVideo(file) {
+    const fd = new FormData();
+    fd.append('file', file);
+    const o = currentOpts();
+    const stride = S._videoOpts?.stride?.value || 1;
+    const max = S._videoOpts?.max?.value || 300;
+    busy(true, '正在逐帧推理并编码视频…');
+    try {
+      const r = await API.form(
+        `/api/models/${S.modelJobId}/run/video?conf=${o.conf}&iou=${o.iou}&imgsz=${o.imgsz}&stride=${stride}&max_frames=${max}`,
+        fd,
+      );
+      showRunResult(r);
+    } catch (e) { toast(e.message, 'err'); }
+    busy(false);
+  }
+
+  function showRunResult(r) {
+    // 历史记录接口返回的是 DB 行（id 而非 run_id），统一一下字段
+    const runId = r.run_id ?? r.id;
+    S.lastRun = {
+      ...r,
+      run_id: runId,
+      download_url: r.download_url || `/api/runs/${runId}/download`,
+    };
+    clear(resultBox);
+    resultBox.append(renderRunSummary(S.lastRun));
+    resultBox.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+
+  view.append(modelCard, runCard, resultBox);
+
+  // 历史记录
+  const histBox = h('div', { class: 'card' }, [h('h3', { text: '最近运行记录' })]);
+  view.append(histBox);
+  try {
+    const runs = (await API.get(`/api/runs?limit=12`)).items || [];
+    if (!runs.length) histBox.append(h('div', { class: 'empty small', text: '还没有运行记录' }));
+    else {
+      histBox.append(h('table', { class: 'mt8' }, [
+        h('thead', {}, [h('tr', {}, [
+          h('th', { text: '#' }), h('th', { text: '模型' }), h('th', { text: '类型' }),
+          h('th', { text: '规模' }), h('th', { class: 'num', text: '检出' }), h('th', { text: '时间' }), h('th', { text: '' }),
+        ])]),
+        h('tbody', {}, runs.map((x) => h('tr', {}, [
+          h('td', { class: 'mono', text: String(x.id) }),
+          h('td', { class: 'small', text: `#${x.job_id} ${x.job_name}` }),
+          h('td', {}, [h('span', { class: 'badge', text: x.kind })]),
+          h('td', { class: 'small muted', text: x.kind === 'video' ? `${x.summary?.frames_processed || 0} 帧` : `${x.image_count} 张` }),
+          h('td', { class: 'num', text: String(x.det_count) }),
+          h('td', { class: 'tiny muted', text: x.created_at }),
+          h('td', {}, [
+            h('button', {
+              class: 'btn sm ghost', text: '查看',
+              onclick: async () => {
+                try { showRunResult(await API.get(`/api/runs/${x.id}`)); } catch (e) { toast(e.message, 'err'); }
+              },
+            }),
+            h('a', { class: 'btn sm ghost', href: `/api/runs/${x.id}/download`, text: '下载' }),
+          ]),
+        ]))),
+      ]));
+    }
+  } catch (e) { /* 历史加载失败不影响主流程 */ }
+
+  renderSourceBody();
+  if (S.lastRun) resultBox.append(renderRunSummary(S.lastRun));
+
+  // #...&auto=1：直接用默认参数跑一次 val 集，便于演示/截图
+  if (S.autoRun) {
+    S.autoRun = false;
+    setTimeout(async () => {
+      try {
+        const r = await API.post(`/api/models/${S.modelJobId}/run/images`, {
+          split: 'val', limit: 12, conf: 0.3, iou: 0.45, imgsz: 320,
+        });
+        showRunResult(r);
+      } catch (e) { toast(e.message, 'err'); }
+    }, 300);
+  }
+}
+
+function renderRunSummary(r) {
+  const s = r.summary || {};
+  const items = r.items || [];
+  const isVideo = r.kind === 'video';
+
+  const cards = h('div', { class: 'grid c4' }, isVideo ? [
+    statCard('处理帧数', fmt.num(s.frames_processed), `跳帧 ${s.stride} / 共 ${s.frames_total || '-'} 帧`),
+    statCard('检出目标', fmt.num(s.detections), `${s.fps ?? '-'} FPS`),
+    statCard('平均耗时', `${s.avg_ms ?? '-'} ms`, '单帧推理'),
+    statCard('输出视频', s.out_fps ? `${s.out_fps} fps` : '-', `源 ${s.src_fps || '-'} fps`),
+  ] : [
+    statCard('推理图片', fmt.num(s.images), `${s.with_detection || 0} 张有目标`),
+    statCard('检出目标', fmt.num(s.detections), s.fps ? `${s.fps} FPS` : ''),
+    statCard('平均耗时', `${s.avg_ms ?? '-'} ms`, s.model_load_ms ? `含预热 ${s.model_load_ms}ms` : '单张推理'),
+    s.compare
+      ? statCard('与标注对比', `TP ${s.compare.tp} / FP ${s.compare.fp}`, `FN ${s.compare.fn} · P ${s.compare.precision ?? '-'} R ${s.compare.recall ?? '-'}`)
+      : statCard('模型', `#${r.job_id}`, ''),
+  ]);
+
+  const cc = s.class_counts || {};
+  const classRows = Object.entries(cc).map(([k, v]) => h('tr', {}, [
+    h('td', { text: k }), h('td', { class: 'num', text: String(v) }),
+  ]));
+
+  const gallery = h('div', { class: 'result-grid' }, items.filter((it) => it.preview_url).map((it) => h('figure', {
+    onclick: () => window.open(it.preview_url, '_blank'),
+    title: '点击查看原图',
+  }, [
+    h('img', { src: it.preview_url, loading: 'lazy' }),
+    h('figcaption', {}, [
+      h('span', { text: it.filename || `frame ${it.frame}` }),
+      h('span', { text: `${it.count ?? 0} 个`, style: { color: it.count ? 'var(--accent)' : 'var(--muted)' } }),
+    ]),
+  ])));
+
+  return h('div', { class: 'card mt16', style: { position: 'relative' } }, [
+    h('div', { class: 'row between mb12' }, [
+      h('div', { class: 'row' }, [
+        h('h3', { text: '运行结果' }),
+        h('span', { class: 'badge ok', text: `运行 #${r.run_id || '-'}` }),
+        h('span', { class: 'tiny muted', text: `模型 #${r.job_id} · ${r.kind}` }),
+      ]),
+      h('div', { class: 'row' }, [
+        r.video_url ? h('a', { class: 'btn sm', href: r.video_url, target: '_blank', text: '查看输出视频' }) : null,
+        r.download_url ? h('a', { class: 'btn sm primary', href: r.download_url, text: '下载结果包' }) : null,
+      ]),
+    ]),
+    cards,
+    Object.keys(cc).length ? h('div', { class: 'grid c2 mt16' }, [
+      h('div', {}, [
+        h('div', { class: 'small', html: '<b>类别分布</b>' }),
+        h('table', { class: 'mt8' }, [
+          h('thead', {}, [h('tr', {}, [h('th', { text: '类别' }), h('th', { class: 'num', text: '检出数' })])]),
+          h('tbody', {}, classRows),
+        ]),
+      ]),
+      h('div', { class: 'small muted' }, [
+        h('div', { html: '<b>产物</b>' }),
+        h('div', { class: 'mt8', text: '结果包内含：带框图片、results.json、results.csv' + (isVideo ? '、annotated.mp4' : '') }),
+        h('div', { class: 'mt8', text: isVideo
+          ? '视频逐帧推理，跳帧越大速度越快；需要处理长视频/摄像头请用 predict.py --source 0。'
+          : '可直接把 best.pt + predict.py 拷到现场机器部署，无需启动 Web 服务。' }),
+      ]),
+    ]) : null,
+    r.video_url ? h('div', { class: 'video-box mt16' }, [
+      h('video', { src: r.video_url, controls: true, playsinline: true }),
+    ]) : null,
+    gallery.childElementCount ? h('div', { class: 'mt16' }, [
+      h('div', { class: 'small mb8', html: '<b>带框结果</b>（点击放大）' }),
+      gallery,
+    ]) : null,
+    items.length ? h('div', { class: 'mt16' }, [
+      h('div', { class: 'small mb8', html: '<b>逐图明细</b>' }),
+      h('div', { style: { maxHeight: '260px', overflow: 'auto' } }, [
+        h('table', {}, [
+          h('thead', {}, [
+            h('tr', {}, [
+              h('th', { text: '文件' }),
+              h('th', { class: 'num', text: '目标数' }),
+              h('th', { class: 'num', text: '耗时' }),
+              h('th', { text: '类别' }),
+            ]),
+          ]),
+          h('tbody', {}, items.slice(0, 200).map((it) => h('tr', {}, [
+            h('td', { class: 'mono tiny', text: it.filename || String(it.frame) }),
+            h('td', { class: 'num', text: String(it.count ?? 0) }),
+            h('td', { class: 'num', text: `${it.elapsed_ms ?? '-'} ms` }),
+            h('td', { class: 'tiny muted', text: (it.detections || []).map((d) => `${d.class_name}:${d.conf}`).slice(0, 4).join(' ') || '-' }),
+          ]))),
+        ]),
+      ]),
+    ]) : null,
+  ]);
+}
+
+/* ================================================================ 导出 */
+function renderExport(view) {
+  const fmtSel = selectInput({ options: [['yolo', 'YOLO txt + 图片（zip）'], ['coco', 'COCO json']], value: 'yolo' });
+  const splitSel = selectInput({ options: [['all', '全部图片'], ['train', '仅 train'], ['val', '仅 val'], ['test', '仅 test']], value: 'all' });
+  const includeEmpty = h('input', { type: 'checkbox', checked: true });
+  const result = h('div', { class: 'mt16' });
+
+  view.append(h('div', { class: 'card' }, [
+    h('h3', { text: '导出标注结果' }),
+    h('div', { class: 'hint', text: '导出内容始终以数据库中的最新标注为准，可直接用于其它平台或交付。' }),
+    h('div', { class: 'grid c3' }, [
+      h('div', { class: 'field' }, [h('label', { text: '格式' }), fmtSel]),
+      h('div', { class: 'field' }, [h('label', { text: '范围' }), splitSel]),
+      h('div', { class: 'field' }, [h('label', { text: '空图处理' }), h('label', { class: 'check', style: { height: '33px' } }, [includeEmpty, '包含无标注图片'])]),
+    ]),
+    h('div', { class: 'row mt16' }, [
+      h('button', {
+        class: 'btn primary', text: '生成导出文件',
+        onclick: async (e) => {
+          e.target.disabled = true;
+          try {
+            const r = await API.post(`/api/datasets/${S.dataset.id}/export`, {
+              format: fmtSel.value, split: splitSel.value, include_empty: includeEmpty.checked,
+            });
+            S.exports.unshift(r);
+            clear(result);
+            result.append(h('div', { class: 'card' }, [
+              h('div', { class: 'row between' }, [
+                h('div', { class: 'row' }, [
+                  h('span', { class: 'badge ok', text: '生成成功' }),
+                  h('span', { class: 'mono small', text: r.filename }),
+                  h('span', { class: 'tiny muted', text: fmt.bytes(r.size) }),
+                ]),
+                h('a', { class: 'btn sm primary', href: r.download_url, download: '', text: '下载' }),
+              ]),
+            ]));
+            toast('导出文件已生成', 'ok');
+          } catch (err) { toast(err.message, 'err'); } finally { e.target.disabled = false; }
+        },
+      }),
+    ]),
+    result,
+  ]),
+  h('div', { class: 'card' }, [
+    h('h3', { text: '格式说明' }),
+    h('div', { class: 'grid c2 mt12' }, [
+      h('div', {}, [
+        h('div', { class: 'small', html: '<b>YOLO 结构</b>' }),
+        h('pre', { class: 'log', style: { height: '150px', marginTop: '6px' }, text: 'dataset.zip\n├── images/*.jpg\n├── labels/*.txt   # cls xc yc w h（归一化）\n├── data.yaml\n├── classes.txt\n└── README.txt' }),
+      ]),
+      h('div', {}, [
+        h('div', { class: 'small', html: '<b>COCO 结构</b>' }),
+        h('pre', { class: 'log', style: { height: '150px', marginTop: '6px' }, text: '{\n  "images": [...],\n  "categories": [{id, name}],\n  "annotations": [{image_id, category_id,\n      bbox: [x, y, w, h], area, iscrowd}]\n}' }),
+      ]),
+    ]),
+  ]));
+}
+
+/* ================================================================ 页面交互 */
+$('#btn-new-dataset').addEventListener('click', newDatasetDialog);
+boot();

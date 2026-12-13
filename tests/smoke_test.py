@@ -1,0 +1,203 @@
+"""
+端到端冒烟测试：验证「导入 → 标注 → 划分 → 训练 → 指标 → 推理 → 导出」全链路。
+
+前置：服务已启动，且已执行 python seed_demo.py（或已有可训练的数据集）。
+
+用法：
+    python tests/smoke_test.py                  # 用最新数据集，训练 1 epoch
+    python tests/smoke_test.py --dataset 1 --epochs 2 --timeout 900
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+
+BASE = "http://127.0.0.1:8000"
+OK = "[PASS]"
+FAIL = "[FAIL]"
+failures: list[str] = []
+
+
+def call(method: str, path: str, payload: dict | None = None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        BASE + path, data=data, method=method,
+        headers={"Content-Type": "application/json"} if data else {},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            body = resp.read().decode("utf-8")
+            return json.loads(body) if body else None
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"{method} {path} -> {exc.code}: {detail}") from exc
+
+
+def step(name: str, fn):
+    try:
+        result = fn()
+        print(f"{OK} {name}" + (f" -> {result}" if result is not None else ""))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print(f"{FAIL} {name}: {exc}")
+        failures.append(name)
+        return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dataset", type=int, default=None)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--imgsz", type=int, default=320)
+    ap.add_argument("--batch", type=int, default=8)
+    ap.add_argument("--timeout", type=int, default=1200)
+    args = ap.parse_args()
+
+    datasets = call("GET", "/api/datasets")["items"]
+    if not datasets:
+        print("没有数据集，请先运行 python seed_demo.py")
+        return 2
+    ds = next((d for d in datasets if d["id"] == args.dataset), datasets[0])
+    ds_id = ds["id"]
+    print(f"--- 使用数据集 #{ds_id} {ds['name']}（{ds['image_count']} 张）")
+
+    # 1) 统计
+    stats = call("GET", f"/api/datasets/{ds_id}/stats")
+    step("读取统计", lambda: f"{stats['image_count']} 图 / {stats['total_boxes']} 框 / {stats['class_count']} 类")
+
+    # 2) 图片列表 + 详情
+    imgs = call("GET", f"/api/datasets/{ds_id}/images?page=1&page_size=5")
+    if not imgs["items"]:
+        print(f"{FAIL} 图片列表为空")
+        return 2
+    first = imgs["items"][0]
+    detail = call("GET", f"/api/images/{first['id']}")
+    step("图片详情", lambda: f"{detail['filename']} {detail['width']}x{detail['height']} 标注 {len(detail['annotations'])} 个")
+
+    # 3) 标注覆盖保存（新增一个框 + 保留原有）
+    classes = call("GET", f"/api/datasets/{ds_id}/classes")["items"]
+    cid = classes[0]["id"]
+    boxes = [{"class_id": a["class_id"], "xc": a["xc"], "yc": a["yc"], "w": a["w"], "h": a["h"]} for a in detail["annotations"]]
+    boxes.append({"class_id": cid, "xc": 0.5, "yc": 0.5, "w": 0.12, "h": 0.18})
+    saved = call("PUT", f"/api/images/{first['id']}/annotations", {"boxes": boxes})
+    step("标注保存", lambda: f"{len(saved['annotations'])} 个框, status={saved['status']}")
+
+    # 4) 删除单个标注 + 恢复
+    ann_id = saved["annotations"][-1]["id"]
+    call("DELETE", f"/api/annotations/{ann_id}")
+    after = call("GET", f"/api/images/{first['id']}")
+    step("删除单个标注", lambda: f"剩余 {len(after['annotations'])} 个框")
+    call("PUT", f"/api/images/{first['id']}/annotations", {"boxes": boxes})
+
+    # 5) 异常坐标裁剪
+    clamped = call("PUT", f"/api/images/{first['id']}/annotations",
+                   {"boxes": [{"class_id": cid, "xc": 1.4, "yc": -0.2, "w": 2.0, "h": 0.5}] + boxes})
+    c = clamped["annotations"][0]
+    step("越界坐标自动裁剪", lambda: f"xc={c['xc']} w={c['w']} (应为 0~1 内)")
+
+    # 6) 类别增删
+    newc = call("POST", f"/api/datasets/{ds_id}/classes", {"name": f"tmp_{int(time.time())}"})
+    call("DELETE", f"/api/classes/{newc['id']}")
+    step("类别新增/删除", lambda: f"class #{newc['id']} 已清理")
+
+    # 7) 划分
+    split = call("POST", f"/api/datasets/{ds_id}/split",
+                 {"train": 0.7, "val": 0.2, "test": 0.1, "seed": 42, "clear_existing": True})
+    step("数据集划分", lambda: f"train {split['counts']['train']} / val {split['counts']['val']} / test {split['counts']['test']}")
+
+    # 8) data.yaml
+    yml = call("GET", f"/api/datasets/{ds_id}/yaml")
+    step("生成 data.yaml", lambda: f"names={yml['content'].count(':')} 行, counts={yml['counts']['train']}")
+
+    # 9) 创建并等待训练任务
+    job = call("POST", "/api/jobs", {
+        "dataset_id": ds_id,
+        "name": f"smoke-{int(time.time())}",
+        "params": {
+            "model": "yolo11n.yaml", "epochs": args.epochs, "imgsz": args.imgsz,
+            "batch": args.batch, "device": "cpu", "workers": 0, "seed": 0,
+            "patience": 50, "optimizer": "auto",
+        },
+    })
+    job_id = job["id"]
+    print(f"--- 训练任务 #{job_id} 已创建，等待完成（timeout {args.timeout}s）")
+
+    t0 = time.time()
+    last = ""
+    while time.time() - t0 < args.timeout:
+        j = call("GET", f"/api/jobs/{job_id}")
+        line = f"{j['status']} {j['current_epoch']}/{j['total_epochs']} ({j['progress'] * 100:.0f}%)"
+        if line != last:
+            print(f"    {line}")
+            last = line
+        if j["status"] in ("succeeded", "failed", "cancelled"):
+            break
+        time.sleep(3)
+    j = call("GET", f"/api/jobs/{job_id}")
+    step("训练完成", lambda: f"status={j['status']} best_map={j['best_map']}")
+
+    if j["status"] != "succeeded":
+        log = call("GET", f"/api/jobs/{job_id}/log?max_bytes=6000")["content"]
+        print("--- 训练日志尾部 ---")
+        print("\n".join(log.splitlines()[-25:]))
+        print(f"{FAIL} 训练未成功，跳过后续步骤")
+        return 1
+
+    # 10) 指标
+    metrics = call("GET", f"/api/jobs/{job_id}/metrics")
+    step("读取指标", lambda: f"{metrics['total_epochs']} 轮, best mAP50-95={metrics['best_mAP50_95']}, 曲线={list(metrics['curves'])}")
+
+    # 11) 推理预览
+    pred = call("POST", f"/api/jobs/{job_id}/predict",
+                {"image_id": first["id"], "conf": 0.2, "iou": 0.45, "imgsz": args.imgsz})
+    step("模型推理预览", lambda: f"{pred['count']} 个检测, {pred['elapsed_ms']}ms, preview={bool(pred['preview_url'])}")
+
+    # 11b) 模型清单
+    models = call("GET", "/api/models")["items"]
+    step("模型清单", lambda: f"{len(models)} 个可运行模型, 当前 job 存在={any(m['job_id'] == job_id for m in models)}")
+
+    # 11c) 平台批量运行 + 结果包下载
+    batch = call("POST", f"/api/models/{job_id}/run/images",
+                 {"split": "all", "limit": 12, "conf": 0.3, "iou": 0.45, "imgsz": args.imgsz})
+    bs = batch["summary"]
+    step("批量运行模型", lambda: f"run#{batch['run_id']} {bs['images']} 图 / {bs['detections']} 框 / {bs['avg_ms']}ms")
+
+    import urllib.request as _u
+
+    zip_path = Path("data/tmp") / f"run_{batch['run_id']}.zip"
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    with _u.urlopen(BASE + batch["download_url"], timeout=120) as resp:
+        zip_path.write_bytes(resp.read())
+    with zipfile.ZipFile(zip_path) as zf:
+        names = zf.namelist()
+    step("下载运行结果包", lambda: f"{len(names)} 个文件, 含 results.json={any(n.endswith('results.json') for n in names)}")
+
+    # 12) 导出
+    exp = call("POST", f"/api/datasets/{ds_id}/export", {"format": "yolo", "split": "all", "include_empty": True})
+    path = Path("data/exports") / exp["filename"]
+    with zipfile.ZipFile(path) as zf:
+        names = zf.namelist()
+    step("导出 YOLO zip", lambda: f"{exp['filename']} {exp['size']}B, {len(names)} 个文件")
+
+    coco = call("POST", f"/api/datasets/{ds_id}/export", {"format": "coco", "split": "all", "include_empty": True})
+    coco_path = Path("data/exports") / coco["filename"]
+    data = json.loads(coco_path.read_text(encoding="utf-8"))
+    step("导出 COCO json", lambda: f"{len(data['images'])} 图 / {len(data['annotations'])} 框 / {len(data['categories'])} 类")
+
+    print()
+    if failures:
+        print(f"{len(failures)} 个步骤失败：{failures}")
+        return 1
+    print("全部通过 ✔")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

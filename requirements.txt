@@ -1,0 +1,13 @@
+# 后端框架
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
+
+# 视觉 / 训练依赖（平台的核心能力来源）
+ultralytics>=8.2.0
+torch>=2.0.0
+torchvision>=0.15.0
+opencv-python>=4.8.0
+pillow>=10.0.0
+numpy>=1.24
+pyyaml>=6.0

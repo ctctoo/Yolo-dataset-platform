@@ -1,0 +1,26 @@
+# 运行期数据（数据集、权重、日志、导出产物）
+data/
+shots/
+weights/*.pt
+
+# Python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# CLI 推理输出
+runs/
+
+
+# WorkBuddy 本地元数据（记忆/会话），不入库
+.workbuddy/
+
+# 设计稿导出文件
+*.miora

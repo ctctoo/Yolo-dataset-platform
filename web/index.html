@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YOLO 数据集与训练平台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="dot">Y</span>
+    <span>YOLO 训练工作台</span>
+    <small>数据 · 标注 · 训练 · 评估</small>
+  </div>
+  <div class="env" id="env-info"></div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar">
+    <div class="side-head">
+      <span>数据集</span>
+      <button class="icon-btn" id="btn-new-dataset" title="新建数据集">＋</button>
+    </div>
+    <div class="dataset-list" id="dataset-list"></div>
+    <div class="side-foot">
+      选择左侧数据集后，使用右侧标签页完成全流程
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="ds-header" id="ds-header"></div>
+    <nav class="tabs" id="tabs"></nav>
+    <section class="view" id="view"></section>
+  </main>
+</div>
+
+<div id="toast" class="toast"></div>
+<div id="modal-root"></div>
+
+<script src="/static/api.js"></script>
+<script src="/static/charts.js"></script>
+<script src="/static/annotate.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>
