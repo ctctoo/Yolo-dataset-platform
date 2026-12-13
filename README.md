@@ -1,5 +1,8 @@
 # YOLO 数据集与训练平台
 
+[![CI](https://github.com/ctctoo/Yolo-dataset-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/ctctoo/Yolo-dataset-platform/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 从**数据导入 → 格式校验 → 在线标注 → 数据划分 → 训练 → 指标可视化 → 结果预览 → 导出**的一体化工作台。
 后端 FastAPI + SQLite，训练调用 ultralytics (YOLOv5/v8/v11)，前端零构建的原生 JS（含自研 Canvas 标注器）。
 
@@ -482,3 +485,30 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 - 服务重启不会恢复运行中的训练进程（进程已脱离父进程），会把任务判为失败，需重新提交。
 - 标注仅支持检测框（BBox）；分割多边形导入时会转成外接框。
 - 平台内推理是同步接口：单次图片 ≤200 张、视频 ≤300MB/≤1200 帧；超长视频或实时流请用 `predict.py`（支持摄像头与 RTSP，边跑边出结果）。
+
+---
+
+## 12. 持续集成（GitHub Actions）
+
+`.github/workflows/ci.yml`，push / PR 到 `main` 或手动触发时执行两个 Job：
+
+| Job | 内容 | 耗时（参考） |
+|-----|------|--------------|
+| `static-check` | `compileall` + `import app.main`（路由注册）+ `node --check` 前端 JS（不装 torch，秒级） | ≈ 30 s |
+| `smoke` | 装 torch CPU 版 + ultralytics → 起服务 → `seed_demo.py --count 12` → 训练 1 epoch @160px → 标注/划分/指标/推理/导出全链路 | ≈ 3–6 min |
+
+失败时自动上传 `server.log` 与任务日志（artifact 保留 7 天）。
+
+本地等价自检：
+
+```bash
+python -m compileall -q app config tests && python -c "import app.main"
+for f in web/static/*.js; do node --check "$f"; done
+python run.py &            # 另开终端
+python seed_demo.py --count 12
+python tests/smoke_test.py --epochs 1 --imgsz 160 --batch 4
+```
+
+## 13. License
+
+[MIT](LICENSE) © 2026 Dajak Chan (ctctoo)
