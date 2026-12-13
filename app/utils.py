@@ -18,6 +18,20 @@ from config import settings
 _UNSAFE = re.compile(r"[^\w\u4e00-\u9fff.\-]+", re.UNICODE)
 
 
+# ------------------------------------------------------------------ 文件
+def link_or_copy(src: Path, dst: Path) -> None:
+    """优先硬链接（同盘零拷贝），跨盘或文件系统不支持时退化为复制。"""
+    import shutil
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except (OSError, NotImplementedError):
+        shutil.copy2(src, dst)
+
+
 # ------------------------------------------------------------------ 路径
 def dataset_dir(dataset_id: int) -> Path:
     return settings.DATASETS_DIR / str(dataset_id)

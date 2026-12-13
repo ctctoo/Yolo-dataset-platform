@@ -10,7 +10,16 @@ import shutil
 from pathlib import Path
 
 from app import db
-from app.utils import dataset_dir, ensure_dataset_dirs, images_dir, job_dir, labels_dir, sanitize_filename
+from app.utils import (
+    dataset_dir,
+    ensure_dataset_dirs,
+    images_dir,
+    job_dir,
+    labels_dir,
+    link_or_copy,
+    sanitize_filename,
+    thumbs_dir,
+)
 
 
 # ------------------------------------------------------------------ 数据集
@@ -75,6 +84,119 @@ def update_dataset(dataset_id: int, name: str | None, description: str | None) -
         ),
     )
     return get_dataset(dataset_id)  # type: ignore[return-value]
+
+
+def dataset_impact(dataset_id: int) -> dict:
+    """删除前的"影响面"盘点：让用户在确认框里看到到底会失去什么。"""
+    ds = get_dataset(dataset_id)
+    if not ds:
+        raise KeyError("数据集不存在")
+
+    jobs = db.query_all("SELECT id, status FROM jobs WHERE dataset_id = ?", (dataset_id,))
+    running = sum(1 for j in jobs if j["status"] in ("running", "pending"))
+    boxes = db.scalar(
+        "SELECT COUNT(*) FROM annotations a JOIN images i ON i.id = a.image_id WHERE i.dataset_id = ?",
+        (dataset_id,),
+    )
+
+    def dir_size(path: Path) -> int:
+        if not path.exists():
+            return 0
+        return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+
+    total = dir_size(dataset_dir(dataset_id))
+    for j in jobs:
+        total += dir_size(job_dir(j["id"]))
+
+    return {
+        "dataset_id": dataset_id,
+        "name": ds["name"],
+        "images": ds["image_count"],
+        "labeled": ds["labeled_count"],
+        "boxes": boxes,
+        "classes": ds["class_count"],
+        "jobs": len(jobs),
+        "running_jobs": running,
+        "disk_bytes": total,
+        "disk_mb": round(total / 1024 / 1024, 2),
+    }
+
+
+def clone_dataset(dataset_id: int, name: str | None = None, with_splits: bool = True) -> dict:
+    """
+    复制数据集：图片走硬链接（零拷贝），类别/标注/划分全部重建为新 id。
+    用途：保留原始标注做对照实验（换划分比例、清空重标、试不同增强策略）。
+    训练任务不复制——任务属于某次实验，不是数据的一部分。
+    """
+    src = get_dataset(dataset_id)
+    if not src:
+        raise KeyError("数据集不存在")
+
+    base = sanitize_filename((name or f"{src['name']}-副本").strip()) or "dataset-copy"
+    final, n = base, 2
+    while db.query_one("SELECT id FROM datasets WHERE name = ?", (final,)):
+        final = f"{base}-{n}"
+        n += 1
+
+    now = db.now_iso()
+    new_id = db.insert(
+        "INSERT INTO datasets(name, description, created_at, updated_at) VALUES (?,?,?,?)",
+        (final, src["description"], now, now),
+    )
+    ensure_dataset_dirs(new_id)
+
+    # 类别：保持顺序与配色（顺序即训练时的 names 索引）
+    cmap: dict[int, int] = {}
+    for c in db.query_all("SELECT * FROM classes WHERE dataset_id = ? ORDER BY id", (dataset_id,)):
+        cmap[c["id"]] = db.insert(
+            "INSERT INTO classes(dataset_id, name, color, created_at) VALUES (?,?,?,?)",
+            (new_id, c["name"], c["color"], now),
+        )
+
+    # 图片：DB 行 + 文件（images/labels/thumbs 三类）
+    imap: dict[int, int] = {}
+    src_thumbs, dst_thumbs = thumbs_dir(dataset_id), thumbs_dir(new_id)
+    for im in db.query_all(
+        "SELECT * FROM images WHERE dataset_id = ? ORDER BY sort_index, id", (dataset_id,)
+    ):
+        split = im["split"] if with_splits else "unassigned"
+        new_iid = db.insert(
+            """INSERT INTO images(dataset_id, filename, rel_path, width, height, file_size,
+                                  md5, split, status, sort_index, imported_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (new_id, im["filename"], im["rel_path"], im["width"], im["height"], im["file_size"],
+             im["md5"], split, im["status"], im["sort_index"], im["imported_at"]),
+        )
+        imap[im["id"]] = new_iid
+
+        src_img = images_dir(dataset_id) / im["filename"]
+        if src_img.is_file():
+            link_or_copy(src_img, images_dir(new_id) / im["filename"])
+        stem = Path(im["filename"]).stem
+        src_lab = labels_dir(dataset_id) / f"{stem}.txt"
+        if src_lab.is_file():
+            link_or_copy(src_lab, labels_dir(new_id) / f"{stem}.txt")
+        src_thumb = src_thumbs / f"{im['id']}.jpg"
+        if src_thumb.is_file():
+            link_or_copy(src_thumb, dst_thumbs / f"{new_iid}.jpg")
+
+    # 标注
+    rows = db.query_all(
+        """SELECT a.* FROM annotations a JOIN images i ON i.id = a.image_id
+           WHERE i.dataset_id = ? ORDER BY a.id""",
+        (dataset_id,),
+    )
+    for a in rows:
+        new_cid = cmap.get(a["class_id"])
+        if new_cid is None:
+            continue
+        db.insert(
+            """INSERT INTO annotations(image_id, class_id, xc, yc, w, h, created_at, updated_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (imap[a["image_id"]], new_cid, a["xc"], a["yc"], a["w"], a["h"], now, now),
+        )
+
+    return get_dataset(new_id)  # type: ignore[return-value]
 
 
 def delete_dataset(dataset_id: int) -> None:

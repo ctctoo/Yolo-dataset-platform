@@ -119,11 +119,30 @@ function renderSidebar() {
     const active = S.dataset && S.dataset.id === d.id;
     box.append(h('div', {
       class: `ds-item ${active ? 'active' : ''}`,
+      title: `${d.name}｜${d.image_count} 张 / ${d.box_count || 0} 框 / ${d.job_count || 0} 次训练`,
       onclick: () => selectDataset(d.id),
     }, [
       h('div', { class: 'name', text: d.name }),
-      h('div', { class: 'meta', text: `${d.image_count} 张 · ${d.class_count} 类 · 已标注 ${d.labeled_count}` }),
+      h('div', { class: 'meta' }, [
+        h('span', { text: `${d.image_count} 张` }),
+        h('i'),
+        h('span', { text: `${d.class_count} 类` }),
+        h('i'),
+        h('span', { text: `已标注 ${d.labeled_count}` }),
+      ]),
+      h('div', { class: 'ds-actions' }, [
+        iconBtn('✎', '重命名', (e) => { e.stopPropagation(); renameDatasetDialog(d); }),
+        iconBtn('⧉', '复制数据集', (e) => { e.stopPropagation(); cloneDatasetDialog(d); }),
+        iconBtn('✕', '删除数据集', (e) => { e.stopPropagation(); deleteDatasetWizard(d); }, true),
+      ]),
     ]));
+  });
+}
+
+function iconBtn(text, title, onclick, danger = false) {
+  return h('button', {
+    class: `icon-btn ${danger ? 'danger' : ''}`, title, text,
+    onclick: (e) => { e.stopPropagation(); onclick(e); },
   });
 }
 
@@ -382,8 +401,9 @@ function renderOverview(view) {
         h('div', { class: 'card-sub', text: '数据全部落在 data/datasets/ 下，可整目录拷贝到其它机器复用。' }),
       ]),
       h('div', { class: 'actions' }, [
-        h('button', { class: 'btn sm ghost', text: '编辑', onclick: editDatasetDialog }),
-        h('button', { class: 'btn sm danger', text: '删除', onclick: deleteDataset }),
+        h('button', { class: 'btn sm ghost', text: '编辑', onclick: () => editDatasetDialog() }),
+        h('button', { class: 'btn sm ghost', text: '复制', onclick: () => cloneDatasetDialog(S.dataset) }),
+        h('button', { class: 'btn sm danger', text: '删除', onclick: () => deleteDatasetWizard(S.dataset) }),
       ]),
     ]),
     h('dl', { class: 'kv' }, [
@@ -411,6 +431,15 @@ function renderOverview(view) {
   ]);
   view.append(stepsBlock(), cards, healthCard, h('div', { class: 'grid c2 mt16' }, [classCard, infoCard]));
   loadHealth().then((hl) => renderHealthCard(healthCard, hl));
+
+  // 深链接 #...&dlg=delete|rename|clone 直接打开对应对话框（便于演示/截图，不执行任何写操作）
+  const dlg = /(?:^|[#&])dlg=(\w+)/.exec(location.hash || '');
+  if (dlg && !S.dlgShown) {
+    S.dlgShown = true;
+    if (dlg[1] === 'delete') deleteDatasetWizard(S.dataset);
+    else if (dlg[1] === 'rename') renameDatasetDialog(S.dataset);
+    else if (dlg[1] === 'clone') cloneDatasetDialog(S.dataset);
+  }
 }
 
 /* ================================================================ 数据体检 */
@@ -755,9 +784,11 @@ async function deleteClass(c) {
   }
 }
 
-function editDatasetDialog() {
-  const nameInput = h('input', { type: 'text', value: S.dataset.name });
-  const descInput = h('textarea', { rows: 4, text: S.dataset.description || '' });
+function editDatasetDialog(target) {
+  const ds = target || S.dataset;
+  const nameInput = h('input', { type: 'text', value: ds.name });
+  const descInput = h('textarea', { rows: 4, text: ds.description || '' });
+  const isCurrent = S.dataset && S.dataset.id === ds.id;
   modal({
     title: '编辑数据集信息',
     content: h('div', { class: 'grid' }, [
@@ -766,26 +797,128 @@ function editDatasetDialog() {
     ]),
     okText: '保存',
     onOk: async () => {
+      const name = nameInput.value.trim();
+      if (!name) { toast('名称不能为空', 'err'); return false; }
       try {
-        await API.patch(`/api/datasets/${S.dataset.id}`, { name: nameInput.value.trim(), description: descInput.value });
-        await reloadDatasetMeta(); renderView();
+        await API.patch(`/api/datasets/${ds.id}`, { name, description: descInput.value });
+        await loadDatasets();
+        if (isCurrent) { S.dataset.name = name; S.dataset.description = descInput.value; renderHeader(); renderView(); }
         toast('已保存', 'ok');
       } catch (e) { toast(e.message, 'err'); return false; }
     },
   });
 }
 
-async function deleteDataset() {
-  const ok = await confirmDialog('删除数据集', `将删除「${S.dataset.name}」的全部图片、标注、训练任务与磁盘文件，且不可恢复。`, true);
-  if (!ok) return;
-  try {
-    await API.del(`/api/datasets/${S.dataset.id}`);
-    S.dataset = null; S.stats = null; S.classes = [];
-    await loadDatasets();
+function renameDatasetDialog(ds) {
+  const input = h('input', { type: 'text', value: ds.name });
+  modal({
+    title: '重命名数据集',
+    content: h('div', { class: 'grid' }, [
+      h('div', { class: 'field' }, [h('label', { text: '新名称' }), input]),
+      h('div', { class: 'small muted', text: '只改显示名与存储名，图片、标注、任务都不受影响。' }),
+    ]),
+    okText: '保存',
+    onOk: async () => {
+      const name = input.value.trim();
+      if (!name) { toast('名称不能为空', 'err'); return false; }
+      if (name === ds.name) return;
+      try {
+        await API.patch(`/api/datasets/${ds.id}`, { name });
+        await loadDatasets();
+        if (S.dataset && S.dataset.id === ds.id) { S.dataset.name = name; renderHeader(); renderView(); }
+        toast('已重命名', 'ok');
+      } catch (e) { toast(e.message, 'err'); return false; }
+    },
+  });
+}
+
+async function cloneDatasetDialog(ds) {
+  const input = h('input', { type: 'text', value: `${ds.name}-副本` });
+  const keep = h('input', { type: 'checkbox', checked: true });
+  modal({
+    title: `复制数据集「${ds.name}」`,
+    content: h('div', { class: 'grid' }, [
+      h('div', { class: 'field' }, [h('label', { text: '新数据集名称' }), input]),
+      h('label', { class: 'check' }, [keep, '保留原划分（train/val/test）']),
+      h('div', { class: 'small muted', text: '图片用硬链接复制（同盘零拷贝），类别与标注重建；训练任务不复制。适合做对照实验。' }),
+    ]),
+    okText: '开始复制',
+    onOk: async () => {
+      const name = input.value.trim();
+      if (!name) { toast('名称不能为空', 'err'); return false; }
+      try {
+        const nd = await API.post(`/api/datasets/${ds.id}/clone`, { name, with_splits: keep.checked });
+        await loadDatasets();
+        await selectDataset(nd.id);
+        toast(`已复制为「${nd.name}」（${nd.image_count} 图 / ${nd.class_count} 类）`, 'ok');
+      } catch (e) { toast(e.message, 'err'); return false; }
+    },
+  });
+}
+
+async function deleteDatasetWizard(ds) {
+  let impact = null;
+  try { impact = await API.get(`/api/datasets/${ds.id}/impact`); } catch (_) { impact = null; }
+
+  const input = h('input', { type: 'text', placeholder: `输入 ${ds.name} 以确认` });
+  const rows = impact ? [
+    h('dt', { text: '图片 / 已标注' }), h('dd', { text: `${impact.images} 张 / ${impact.labeled} 张` }),
+    h('dt', { text: '标注框 / 类别' }), h('dd', { text: `${impact.boxes} 个 / ${impact.classes} 类` }),
+    h('dt', { text: '训练任务' }), h('dd', { text: `${impact.jobs} 个${impact.running_jobs ? `（${impact.running_jobs} 个正在运行，会先取消）` : ''}` }),
+    h('dt', { text: '磁盘占用' }), h('dd', { text: `${impact.disk_mb} MB` }),
+  ] : [h('dt', { text: '统计' }), h('dd', { text: '暂不可用，仍将删除全部数据与磁盘文件' })];
+
+  const { close } = modal({
+    title: `删除数据集「${ds.name}」`,
+    content: h('div', {}, [
+      h('div', { class: 'banner danger mb12' }, [
+        h('div', { class: 'grow' }, [
+          h('div', { class: 'bn-title', text: '此操作不可恢复' }),
+          h('div', { class: 'bn-body', text: '将永久删除图片、标注、类别、训练任务与磁盘文件。' }),
+        ]),
+      ]),
+      h('dl', { class: 'kv' }, rows),
+      h('div', { class: 'field mt12' }, [
+        h('label', { text: '请输入数据集名称确认' }),
+        input,
+      ]),
+    ]),
+    okText: '永久删除',
+    cancelText: '取消',
+    onOk: async () => {
+      if (input.value.trim() !== ds.name) {
+        toast('名称不匹配，未删除', 'err');
+        return false;   // 保持弹窗打开
+      }
+      try {
+        await API.del(`/api/datasets/${ds.id}`);
+      } catch (e) {
+        toast(e.message, 'err');
+        return false;
+      }
+      close();
+      await afterDatasetDeleted(ds.id);
+      return false;
+    },
+  });
+}
+
+async function afterDatasetDeleted(deletedId) {
+  toast('数据集已删除', 'ok');
+  const wasCurrent = !S.dataset || S.dataset.id === deletedId;
+  S.health = null; S.trainBases = null; S.trainModel = null;
+  if (wasCurrent) {
+    S.dataset = null; S.stats = null; S.classes = []; S.currentImage = null; S.jobId = null;
+  }
+  await loadDatasets();
+  if (wasCurrent) {
     if (S.datasets.length) await selectDataset(S.datasets[0].id);
     else renderEmpty();
-    toast('数据集已删除', 'ok');
-  } catch (e) { toast(e.message, 'err'); }
+  }
+}
+
+function deleteDataset() {
+  return deleteDatasetWizard(S.dataset);
 }
 
 /* ================================================================ 导入 */

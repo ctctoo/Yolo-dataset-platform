@@ -24,6 +24,11 @@ class DatasetCreate(BaseModel):
         return v
 
 
+class DatasetClone(BaseModel):
+    name: str | None = Field(default=None, max_length=64)
+    with_splits: bool = Field(default=True, description="是否保留原划分（否则全部置为未分配）")
+
+
 class DatasetUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=64)
     description: str | None = Field(default=None, max_length=500)

@@ -9,6 +9,7 @@ from app import db
 from app.schemas import (
     ClassCreate,
     ClassUpdate,
+    DatasetClone,
     DatasetCreate,
     DatasetUpdate,
     ExportRequest,
@@ -37,6 +38,18 @@ def get_dataset(dataset_id: int):
     if not ds:
         raise KeyError("数据集不存在")
     return ds
+
+
+@router.post("/datasets/{dataset_id}/clone", status_code=201)
+def clone_dataset(dataset_id: int, body: DatasetClone):
+    """复制数据集：硬链接图片、重建类别与标注（不含训练任务）。"""
+    return dataset_service.clone_dataset(dataset_id, body.name, body.with_splits)
+
+
+@router.get("/datasets/{dataset_id}/impact")
+def dataset_impact(dataset_id: int):
+    """删除前的影响面：图片/标注/类别/任务/磁盘占用。"""
+    return dataset_service.dataset_impact(dataset_id)
 
 
 @router.patch("/datasets/{dataset_id}")

@@ -257,6 +257,54 @@ def main() -> int:
     data = json.loads(coco_path.read_text(encoding="utf-8"))
     step("导出 COCO json", lambda: f"{len(data['images'])} 图 / {len(data['annotations'])} 框 / {len(data['categories'])} 类")
 
+    # 13) 数据集管理：影响面 → 复制 → 删除副本（源数据集不受影响）
+    impact = call("GET", f"/api/datasets/{ds_id}/impact")
+
+    def check_impact():
+        if impact["images"] != health["summary"]["image_count"]:
+            raise AssertionError("影响面图片数与体检不一致")
+        if impact["boxes"] != health["summary"]["box_count"]:
+            raise AssertionError("影响面框数与体检不一致")
+        if impact["disk_mb"] <= 0:
+            raise AssertionError("磁盘占用统计为 0")
+        return f"{impact['images']} 图 / {impact['boxes']} 框 / {impact['jobs']} 任务 / {impact['disk_mb']}MB"
+
+    step("删除影响面盘点", check_impact)
+
+    import time as _t
+
+    clone_name = f"smoke-clone-{int(_t.time()) % 100000}"
+    clone = call("POST", f"/api/datasets/{ds_id}/clone", {"name": clone_name, "with_splits": True})
+    clone_stats = call("GET", f"/api/datasets/{clone['id']}/stats")
+
+    def check_clone():
+        st = call("GET", f"/api/datasets/{ds_id}/stats")
+        if clone["image_count"] != st["image_count"]:
+            raise AssertionError(f"副本图片数 {clone['image_count']} ≠ 源 {st['image_count']}")
+        if clone_stats["total_boxes"] != st["total_boxes"]:
+            raise AssertionError(f"副本框数 {clone_stats['total_boxes']} ≠ 源 {st['total_boxes']}")
+        if len(clone_stats["classes"]) != len(st["classes"]):
+            raise AssertionError("副本类别数与源不一致")
+        if clone_stats["splits"]["train"] != st["splits"]["train"]:
+            raise AssertionError("副本未保留划分")
+        return f"{clone['id']} {clone_name}：{clone['image_count']} 图 / {clone_stats['total_boxes']} 框 / {len(clone_stats['classes'])} 类，划分已保留"
+
+    step("复制数据集", check_clone)
+
+    call("DELETE", f"/api/datasets/{clone['id']}")
+
+    def check_clone_gone():
+        try:
+            call("GET", f"/api/datasets/{clone['id']}/stats")
+        except RuntimeError as exc:
+            if "404" in str(exc):
+                orig = call("GET", f"/api/datasets/{ds_id}/stats")
+                return f"副本已删除；源数据集仍为 {orig['image_count']} 图 / {orig['total_boxes']} 框"
+            raise
+        raise AssertionError("副本删除后仍可访问")
+
+    step("删除副本且源数据不受影响", check_clone_gone)
+
     print()
     if failures:
         print(f"{len(failures)} 个步骤失败：{failures}")
