@@ -13,6 +13,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -66,9 +67,41 @@ def _params_of(job: dict) -> dict:
     return db.loads(job.get("params"), {}) or {}
 
 
+_JOB_REF = re.compile(r"^job:(\d+)(?:#(best|last))?$", re.IGNORECASE)
+
+
+def is_job_ref(model: str | None) -> bool:
+    return bool(_JOB_REF.match(str(model or "").strip()))
+
+
+def job_ref_id(model: str | None) -> int | None:
+    m = _JOB_REF.match(str(model or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def job_weights(job_id: int, which: str = "best") -> Path:
+    """取平台已训练任务的权重文件（best.pt / last.pt），不存在则给出可操作的报错。"""
+    row = db.query_one("SELECT id, name, status, model_path FROM jobs WHERE id = ?", (job_id,))
+    if not row:
+        raise ValueError(f"任务 #{job_id} 不存在")
+    which = (which or "best").lower()
+    cands: list[Path] = []
+    if which == "best" and row["model_path"]:
+        cands.append(Path(row["model_path"]))
+    cands.append(_run_dir(job_id) / "weights" / f"{which}.pt")
+    for c in cands:
+        if c.is_file() and c.stat().st_size > 1024:
+            return c
+    raise ValueError(
+        f"任务 #{job_id}（{row['name']}）没有可用的 {which}.pt，当前状态：{row['status']}。"
+        f"只有训练成功产出权重的任务才能作为初始模型。"
+    )
+
+
 def resolve_model(model: str) -> str:
     """
     解析模型标识：
+      0) job:<id>[#last] → 平台某个已训练任务的权重（继续训练/微调）；
       1) 绝对/相对路径且文件存在 → 直接使用；
       2) weights/ 目录下有同名权重 → 用本地文件（规避 github 下载失败）；
       3) 官方模型名（.pt 首次会联网下载 / .yaml 完全离线）→ 原样返回。
@@ -76,6 +109,9 @@ def resolve_model(model: str) -> str:
     raw = (model or "").strip()
     if not raw:
         raise ValueError("未指定模型")
+    m = _JOB_REF.match(raw)
+    if m:
+        return str(job_weights(int(m.group(1)), m.group(2) or "best"))
     p = Path(raw)
     if p.is_file():
         return str(p)
@@ -89,18 +125,116 @@ def resolve_model(model: str) -> str:
     raise ValueError(f"不支持的模型：{raw}。可选：{', '.join(settings.ALLOWED_MODELS)}")
 
 
+def dataset_class_names(dataset_id: int) -> list[str]:
+    return [
+        c["name"]
+        for c in db.query_all(
+            "SELECT name FROM classes WHERE dataset_id = ? ORDER BY id", (dataset_id,)
+        )
+    ]
+
+
+def base_job_meta(job_id: int) -> dict:
+    """已训练任务的可复用信息（用于"以其为初始权重继续训练"）。"""
+    row = db.query_one(
+        """SELECT j.id, j.name, j.dataset_id, j.best_map, j.total_epochs, j.status,
+                  j.model_path, d.name AS dataset_name
+           FROM jobs j JOIN datasets d ON d.id = j.dataset_id
+           WHERE j.id = ?""",
+        (job_id,),
+    )
+    if not row:
+        raise ValueError(f"任务 #{job_id} 不存在")
+    names = dataset_class_names(row["dataset_id"])
+    return {
+        "job_id": row["id"],
+        "name": row["name"],
+        "status": row["status"],
+        "dataset_id": row["dataset_id"],
+        "dataset_name": row["dataset_name"],
+        "best_map": row["best_map"],
+        "total_epochs": row["total_epochs"],
+        "classes": names,
+        "nc": len(names),
+        "ref": f"job:{row['id']}",
+    }
+
+
+def list_train_bases(dataset_id: int | None = None) -> dict:
+    """
+    可作为初始权重的模型清单：
+      * official：官方预训练（.pt 自动下载 / .yaml 冷启动）
+      * local   ：weights/ 下手工放置的权重
+      * trained ：平台已训练成功、且权重仍在的模型（job:<id>）
+    并针对目标数据集给出类别兼容性判断，避免"换了类别的数据集直接微调"踩坑。
+    """
+    target = dataset_class_names(dataset_id) if dataset_id else []
+    target_lower = [n.lower() for n in target]
+
+    official = [
+        {"ref": m, "label": m, "kind": "official", "nc": None, "classes": None}
+        for m in settings.ALLOWED_MODELS
+    ]
+    local = [
+        {"ref": str(p), "label": p.name, "kind": "local", "nc": None, "classes": None,
+         "size_mb": round(p.stat().st_size / 1024 / 1024, 2)}
+        for p in sorted(settings.WEIGHTS_DIR.glob("*.pt"))
+        if p.is_file()
+    ]
+
+    trained: list[dict] = []
+    rows = db.query_all(
+        """SELECT id FROM jobs
+           WHERE status = 'succeeded' AND model_path IS NOT NULL
+           ORDER BY id DESC"""
+    )
+    for r in rows:
+        try:
+            meta = base_job_meta(r["id"])
+            weights = job_weights(r["id"], "best")
+        except ValueError:
+            continue
+        if dataset_id and meta["dataset_id"] == dataset_id:
+            # 同数据集的自身产物没有"换类别"风险，标注为同源
+            compat = "same-dataset"
+        elif not target:
+            compat = "unknown"
+        elif meta["nc"] == len(target) and [c.lower() for c in meta["classes"]] == target_lower:
+            compat = "identical"          # 类别完全一致：最稳的微调起点
+        elif meta["nc"] == len(target):
+            compat = "same-count"         # 数量相同但名字不同：需确认索引含义
+        else:
+            compat = "different"          # 类别数不同：分类头会重建，只剩主干可迁移
+        meta.update(
+            {
+                "kind": "trained",
+                "ref": f"job:{r['id']}",
+                "label": f"#{r['id']} {meta['name']}",
+                "size_mb": round(weights.stat().st_size / 1024 / 1024, 2),
+                "compat": compat,
+                "exists": True,
+            }
+        )
+        trained.append(meta)
+
+    return {"target_classes": target, "official": official, "local": local, "trained": trained}
+
+
 def create_job(dataset_id: int, name: str | None, params: dict, auto_start: bool = True) -> dict:
     ds = dataset_service.get_dataset(dataset_id)
     if not ds:
         raise KeyError("数据集不存在")
 
-    model = resolve_model(params.get("model", settings.DEFAULT_TRAIN_PARAMS["model"]))
+    raw_model = str(params.get("model", settings.DEFAULT_TRAIN_PARAMS["model"])).strip()
+    base_job = job_ref_id(raw_model)
+    model = resolve_model(raw_model)
     # 提交时就把权重准备好：本地 → 官方源 → 镜像；拿不到立刻报错，
     # 避免"任务已启动、30 秒后子进程死在下载"的糟糕体验。
     model = weights_service.ensure(model)
 
     params = {**settings.DEFAULT_TRAIN_PARAMS, **params}
     params["model"] = model
+    params["model_ref"] = raw_model
     params["device"] = resolve_device(params["device"])
 
     job_name = (name or f"{Path(model).stem}-{db.now_iso().replace(':', '').replace(' ', '_')}").strip()
@@ -112,6 +246,38 @@ def create_job(dataset_id: int, name: str | None, params: dict, auto_start: bool
 
     folder = job_dir(jid)
     (folder / "run").mkdir(parents=True, exist_ok=True)
+
+    # 以已训练模型为初始权重时：把权重**复制**进本任务目录，形成自包含的快照。
+    # 否则源任务被删除/重新训练（launch_job 会清空 run/）时，本任务的初始权重就消失了。
+    if base_job:
+        meta = base_job_meta(base_job)
+        base_dir = folder / "base"
+        base_dir.mkdir(parents=True, exist_ok=True)
+        dest = base_dir / f"job{base_job}_{Path(model).name}"
+        if Path(model).resolve() != dest.resolve():
+            shutil.copy2(model, dest)
+        ds_names = dataset_class_names(dataset_id)
+        mismatch = (
+            len(ds_names) != meta["nc"]
+            or [n.lower() for n in ds_names] != [n.lower() for n in meta["classes"]]
+        )
+        params.update(
+            {
+                "model": str(dest),
+                "base_job": base_job,
+                "base_job_name": meta["name"],
+                "base_map": meta["best_map"],
+                "base_nc": meta["nc"],
+                "base_classes": meta["classes"],
+                "base_dataset": meta["dataset_name"],
+                "class_mismatch": mismatch,
+            }
+        )
+        db.update(
+            "UPDATE jobs SET model = ?, params = ? WHERE id = ?",
+            (str(dest), db.dumps(params), jid),
+        )
+
     (folder / "params.json").write_text(db.dumps(params), encoding="utf-8")
 
     if auto_start:

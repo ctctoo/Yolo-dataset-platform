@@ -21,6 +21,8 @@ const S = {
   jobs: [],
   lastJob: null,
   jobSig: '',
+  trainModel: null,
+  trainBases: null,
   logOffset: null,
   logFollow: true,
   metricsEpoch: -1,
@@ -43,9 +45,10 @@ function esc(s) {
 
 /* ================================================================ 启动 */
 function parseHash() {
-  const m = /#ds=(\d+)(?:&view=(\w+))?(?:&job=(\d+))?(?:&tab=(\w+))?(?:&auto=(\d))?/.exec(location.hash || '');
+  const m = /#ds=(\d+)(?:&view=(\w+))?(?:&job=(\d+))?(?:&tab=(\w+))?(?:&auto=(\d))?(?:&base=([\w:.%-]+))?/.exec(location.hash || '');
   return m ? {
     ds: Number(m[1]), view: m[2], job: m[3] ? Number(m[3]) : null, tab: m[4], auto: m[5] === '1',
+    base: m[6] ? decodeURIComponent(m[6]) : null,
   } : null;
 }
 
@@ -68,6 +71,7 @@ async function boot() {
     await selectDataset(initial.id);
     if (target) {
       if (target.job) { S.jobId = target.job; S.jobDetailTab = target.tab || 'log'; }
+      if (target.base) S.trainModel = target.base;   // 深链接：&base=job:4 预选初始权重
       S.autoRun = !!target.auto;
       if (target.view && TABS.some((t) => t.key === target.view)) {
         S.view = target.view;
@@ -132,6 +136,8 @@ async function selectDataset(id) {
   S.imgList = { items: [], page: 1, total: 0, filter: { split: 'all', status: 'all', keyword: '' } };
   S.currentImage = null;
   S.jobId = null;
+  S.trainModel = null;
+  S.trainBases = null;
   try { S.models = (await API.get('/api/models')).items || []; } catch (_) { S.models = []; }
   stopPolling();
   renderSidebar();
@@ -763,6 +769,22 @@ function renderAnnotate(view) {
   loadImageList(true);
 }
 
+function groupedSelect(groups, value, onchange, style) {
+  const sel = h('select', { style: style || {} });
+  groups.forEach(({ label, items }) => {
+    if (!items || !items.length) return;
+    const g = h('optgroup', { label });
+    items.forEach(([v, l]) => {
+      const o = h('option', { value: v, text: l });
+      if (String(v) === String(value)) o.selected = true;
+      g.appendChild(o);
+    });
+    sel.appendChild(g);
+  });
+  sel.addEventListener('change', () => onchange(sel.value));
+  return sel;
+}
+
 function selectInput({ options, value, onchange, style }) {
   const sel = h('select', { style: style || {} });
   options.forEach(([v, l]) => {
@@ -1119,6 +1141,41 @@ function splitBar(counts, total) {
 }
 
 /* ================================================================ 训练 */
+const COMPAT_TEXT = {
+  'same-dataset': ['info', '与当前数据集同源：可直接接着训练。建议 lr0 降到 0.001~0.005、epochs 20~50，避免把已收敛的权重打散。'],
+  identical: ['ok', '类别与顺序完全一致：这是最稳的微调起点，收敛速度远快于冷启动。'],
+  'same-count': ['warn', '类别数相同但名称/顺序不同：请确认索引含义一致，否则会把 A 类学成 B 类。'],
+  different: ['warn', '类别数或名称与当前数据集不一致：分类头会被重建，只有骨干权重可迁移，效果接近在 COCO 权重上微调。'],
+  unknown: ['line', '目标数据集还没有类别，先添加类别再训练。'],
+};
+
+function renderBaseHint(bases, ref, el) {
+  if (!el) return;
+  el.className = 'tip';
+  el.textContent = '';
+  const trained = (bases.trained || []).find((x) => x.ref === ref);
+  if (trained) {
+    const [kind, text] = COMPAT_TEXT[trained.compat] || COMPAT_TEXT.unknown;
+    el.className = `base-hint ${kind}`;
+    el.append(
+      h('b', { text: `来自 #${trained.job_id}「${trained.name}」` }),
+      h('span', { text: ` · ${trained.dataset_name} · ${trained.nc} 类 · mAP50-95 ${trained.best_map != null ? Number(trained.best_map).toFixed(3) : '-'}` }),
+      h('div', { style: { marginTop: '3px' }, text }),
+    );
+    return;
+  }
+  if ((bases.local || []).some((x) => x.ref === ref)) {
+    el.append(h('b', { text: '本地权重' }), h('span', { text: '：自定义或手工下载的 .pt，按当前数据集类别重建分类头。' }));
+    return;
+  }
+  if (/[.]ya?ml$/i.test(ref)) {
+    el.append(h('b', { text: '冷启动' }), h('span', { text: '：随机初始化，完全离线可用，但需要更多 epoch 才能收敛。' }));
+    return;
+  }
+  el.append(h('b', { text: ref }), h('span', { text: '：COCO 80 类预训练，会用当前数据集的类别重建检测头。' }));
+}
+
+
 async function renderTrain(view) {
   const dp = S.info?.default_train_params || {};
   const models = S.info?.models || ['yolo11n.pt'];
@@ -1127,17 +1184,50 @@ async function renderTrain(view) {
   const ready = steps.slice(0, 4).every((s) => s.done);
   const blockedStep = steps.slice(0, 4).find((s) => !s.done);
 
+  // tip 允许是字符串，也允许直接传已构建的节点（如动态的初始权重提示）
   const field = (label, input, tip) => h('div', { class: 'field' }, [
-    h('label', { text: label }), input, tip ? h('div', { class: 'tip', text: tip }) : null,
+    h('label', { text: label }),
+    input,
+    tip ? (typeof tip === 'string' ? h('div', { class: 'tip', text: tip }) : tip) : null,
   ]);
   const num = (k, val, min, max, step = 1) => h('input', { type: 'number', 'data-k': k, value: val, min, max, step });
 
-  const modelSel = selectInput({
-    options: models.map((m) => [m, m]),
-    value: dp.model || models[0],
-    onchange: () => {},
-  });
+  // 可作为初始权重的模型（官方预训练 / 本地 weights / 平台已训练）
+  let bases = S.trainBases;
+  if (!bases || bases.datasetId !== S.dataset.id) {
+    try {
+      bases = await API.get(`/api/datasets/${S.dataset.id}/train/bases`);
+      bases.datasetId = S.dataset.id;
+      S.trainBases = bases;
+    } catch (_) {
+      bases = { official: models.map((m) => ({ ref: m, label: m })), local: [], trained: [] };
+    }
+  }
+  const baseHint = h('div', { class: 'tip', id: 'base-hint' });
+
+  const officialPt = (bases.official || []).filter((x) => /[.]pt$/i.test(x.ref));
+  const officialYaml = (bases.official || []).filter((x) => !/[.]pt$/i.test(x.ref));
+  const trainedItems = (bases.trained || []).map((x) => [
+    x.ref,
+    `#${x.job_id} ${x.name}${x.best_map != null ? ` · mAP ${Number(x.best_map).toFixed(3)}` : ''} · ${x.nc} 类`,
+  ]);
+
+  const defaultModel = S.trainModel || dp.model || models[0];
+  const modelSel = groupedSelect(
+    [
+      { label: '官方预训练（首次自动下载）', items: officialPt.map((x) => [x.ref, x.ref]) },
+      { label: '冷启动结构（离线，随机初始化）', items: officialYaml.map((x) => [x.ref, x.ref]) },
+      { label: '本地权重 weights/', items: (bases.local || []).map((x) => [x.ref, `${x.label} · ${x.size_mb}MB`]) },
+      { label: '平台已训练模型（继续训练 / 微调）', items: trainedItems },
+    ],
+    defaultModel,
+    (v) => { S.trainModel = v; renderBaseHint(bases, v, baseHint); },
+  );
   modelSel.dataset.k = 'model';
+  S.trainModel = defaultModel;
+  renderBaseHint(bases, defaultModel, baseHint);
+  const modelField = field('基础模型（初始权重）', modelSel, '官方预训练 / 本地 weights / 平台已训练模型，均可作为起点');
+  modelField.style.gridColumn = 'span 2';
 
   const deviceSel = selectInput({
     options: [
@@ -1178,6 +1268,7 @@ async function renderTrain(view) {
         toast(`任务已创建：#${job.id}`, 'ok');
         S.jobId = job.id;
         S.jobDetailTab = 'log';
+        S.trainBases = null;   // 新任务可能成为后续训练的初始权重，清缓存
         await refreshJobList();
         renderView();
       } catch (err) {
@@ -1200,13 +1291,14 @@ async function renderTrain(view) {
     ]),
     h('div', { class: 'section-label', text: '基础' }),
     h('div', { class: 'grid c3' }, [
-      field('基础模型', modelSel, '.pt 首次会自动下载到 weights/'),
+      modelField,
       field('设备', deviceSel, dev.cuda_available ? 'sm_89 · 8GB' : '未检测到可用 GPU'),
       field('epochs', num('epochs', dp.epochs, 1, 1000), '小数据集建议 100+'),
       field('imgsz', num('imgsz', dp.imgsz, 64, 2048, 32), '训练分辨率'),
       field('batch', num('batch', dp.batch, 1, 512), '显存不足就调小'),
       field('optimizer', optSel, 'auto 会自动选'),
     ]),
+    h('div', { class: 'mt8' }, [baseHint]),
     h('div', { class: 'section-label', text: '优化' }),
     h('div', { class: 'grid c3' }, [
       field('lr0', num('lr0', dp.lr0, 0.0001, 1, 0.001), '初始学习率'),
@@ -1280,7 +1372,8 @@ const JOB_STATUS = {
 
 function jobMeta(job) {
   const model = String(job.model || '').split(/[\\/]/).pop();
-  return `${model} · ${job.current_epoch || 0}/${job.total_epochs} epoch · ${job.params?.imgsz}px · batch ${job.params?.batch}`;
+  const base = job.params?.base_job ? `（初始权重 ← #${job.params.base_job}）` : '';
+  return `${model}${base} · ${job.current_epoch || 0}/${job.total_epochs} epoch · ${job.params?.imgsz}px · batch ${job.params?.batch}`;
 }
 
 async function fetchJobs() {
@@ -1333,6 +1426,7 @@ function renderJobList(jobs) {
         h('span', { text: String(j.model || '').split(/[\\/]/).pop() }),
         h('span', {}, [h('b', { text: `${j.current_epoch || 0}/${j.total_epochs}` }), ' epoch']),
         j.best_map != null ? h('span', {}, ['mAP ', h('b', { text: Number(j.best_map).toFixed(3) })]) : null,
+        j.params?.base_job ? h('span', { class: 'from-base', text: `← #${j.params.base_job}` }) : null,
         h('span', { text: fmt.shortTime(j.created_at) }),
       ]),
       j.status === 'running'
@@ -1389,7 +1483,19 @@ function renderJobActions(job) {
   box.dataset.status = job.status;
   clear(box);
   const btns = [
-    job.has_model ? h('button', { class: 'btn sm', text: '下载 best.pt', onclick: () => window.open(job.download_url, '_blank') }) : null,
+    job.has_model
+      ? h('button', {
+          class: 'btn sm', text: '以此继续训练',
+          title: '把这个任务的 best.pt 作为初始权重，新建一个微调任务',
+          onclick: () => {
+            S.trainModel = `job:${job.id}`;
+            S.trainBases = null;
+            toast(`已选 #${job.id} 作为初始权重，请在训练配置里调整 epochs 后开始训练`, 'ok');
+            switchView('train');
+          },
+        })
+      : null,
+    job.has_model ? h('button', { class: 'btn sm ghost', text: '下载 best.pt', onclick: () => window.open(job.download_url, '_blank') }) : null,
     job.status === 'running' || job.status === 'pending'
       ? h('button', { class: 'btn sm danger', text: '取消', onclick: () => cancelJob(job.id) })
       : h('button', { class: 'btn sm', text: '重新训练', onclick: () => relaunch(job.id) }),

@@ -217,6 +217,47 @@ API 进程                         训练子进程
 - 导出以 DB 为唯一事实来源：YOLO zip（images + labels + data.yaml + classes.txt + README）、
   COCO json（`bbox` 为绝对像素 xywh）。
 
+### 5.6 继续训练（以已训练模型为起点）
+
+任何**训练成功且有权重**的任务，都可以直接作为下一次训练的初始权重，不必再从 COCO 预训练或冷启动开始。
+
+```text
+POST /api/jobs   {"dataset_id": 2,
+                  "params": {"model": "job:4", "epochs": 5, "lr0": 0.002}}
+                  ↑ job:<id> 取该任务的 best.pt；job:<id>#last 取 last.pt
+```
+
+处理链路（`train_service.create_job`）：
+
+```text
+job:4 ─► resolve_model ─► 校验 jobs.model_path / run/weights/best.pt 存在
+      ─► 复制快照到 data/jobs/{新任务}/base/job4_best.pt   ← 关键
+      ─► params 记录谱系：base_job / base_job_name / base_map / base_nc / base_classes / class_mismatch
+      ─► 类别一致性判断（与目标数据集比对名称与顺序）
+```
+
+- **为什么要复制快照**：`launch_job` 每次都会清空本任务 `run/`。若不复制，源任务被删除或被「重新训练」后，
+  这个任务就再也无法复现。复制后每个任务自包含，5 MB 级权重成本可忽略。
+- **类别一致性**（UI 与日志都会提示）：
+
+| 情况 | 分类头 | 建议 |
+|------|--------|------|
+| 同数据集 / 类别名与顺序完全一致 | 全部迁移 | `lr0` 降到 0.001–0.005，`epochs` 20–50，`patience` 调小 |
+| 类别数相同但名称不同 | 结构可迁移，语义按索引对齐 | 先确认索引含义，否则会把 A 类学成 B 类 |
+| 类别数不同 | **重建分类头**，仅骨干迁移 | 等效于在自定义数据上微调预训练权重，别期待 1 epoch 收敛 |
+
+实测（`demo-shapes` 40 图 / 2 类 / RTX 4070 / 320px）：
+
+| 起点 | 达到 mAP50-95 0.879 所需 |
+|------|--------------------------|
+| `yolo11n.yaml` 冷启动 | **100 epoch**（≈7 min） |
+| `yolo11n.pt` 预训练 | 3 epoch 到 0.650，需数十轮 |
+| `job:4`（本数据集已训练模型） | **1 epoch**（3.0 s/epoch） |
+
+前端：训练页「基础模型（初始权重）」下拉按 官方预训练 / 冷启动结构 / 本地 `weights/` / 平台已训练模型 分组，
+选中已训练模型会显示来源任务、数据集、mAP 与类别兼容性提示；任务详情里的「以此继续训练」可一键带入；
+任务卡与详情会标注 `← #4` 谱系。
+
 ---
 
 ## 6. 接口约定
@@ -277,7 +318,8 @@ API 进程                         训练子进程
 
 | 方法 | 路径 | 说明 |
 |------|------|------|
-| POST | `/api/jobs` | `{dataset_id, name?, params}` 创建并启动 |
+| POST | `/api/jobs` | `{dataset_id, name?, params, auto_start?}` 创建并启动（`auto_start=false` 只建任务不跑） |
+| GET | `/api/datasets/{id}/train/bases` | 可作为初始权重的模型（官方 / 本地 / 已训练，含 mAP、类别、兼容性） |
 | GET | `/api/jobs?dataset_id=` | 任务列表 |
 | GET | `/api/jobs/{jid}` | 详情（状态/进度/指标/模型路径） |
 | GET | `/api/jobs/{jid}/log?offset=&max_bytes=` | 日志读取。`offset` 为字节游标：不带则返回尾部（首屏），带上则只返回增量（轮询用），配合 `size/has_more` 可做流式追加 |
@@ -325,7 +367,7 @@ API 进程                         训练子进程
 
 | 参数 | 默认 | 范围/可选 |
 |------|------|-----------|
-| `model` | `yolo11n.pt` | 白名单 + `weights/` 本地权重 + 绝对路径 |
+| `model` | `yolo11n.pt` | 白名单 / `weights/` 本地权重 / 绝对路径 / **`job:<id>`**（已训练任务，可加 `#last`） |
 | `epochs` | 50 | 1–1000 |
 | `imgsz` | 640 | 64–2048 |
 | `batch` | 16 | 1–512 |
@@ -523,6 +565,8 @@ python predict.py --model weights/best.pt --source D:/imgs --benchmark 50 --no-s
 - 服务重启不会恢复运行中的训练进程（进程已脱离父进程），会把任务判为失败，需重新提交。
 - 标注仅支持检测框（BBox）；分割多边形导入时会转成外接框。
 - 平台内推理是同步接口：单次图片 ≤200 张、视频 ≤300MB/≤1200 帧；超长视频或实时流请用 `predict.py`（支持摄像头与 RTSP，边跑边出结果）。
+- 「继续训练」不是 `resume`：不会恢复优化器/学习率调度状态，epoch 从 0 重新计数（平台按微调语义实现，跨数据集也成立）。
+  要严格断点续训需用 ultralytics 原生的 `resume=True`，它对数据/参数一致性要求更苛刻，当前未开放。
 
 ---
 

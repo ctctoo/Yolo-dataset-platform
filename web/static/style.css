@@ -304,6 +304,19 @@ a { color: var(--accent); text-decoration: none; }
 .field > label { font-size: 11.5px; color: var(--ink-3); font-weight: 550; }
 .field .tip { font-size: 11px; color: var(--ink-4); line-height: 1.5; }
 
+/* 初始权重来源提示：区分同源 / 一致 / 需注意 */.base-hint { font-size: 11px; line-height: 1.55; color: var(--ink-4); padding: 6px 8px; border-radius: 6px; background: var(--surface-2, #f7f8fa); }
+.base-hint b { color: var(--ink-2); font-weight: 600; }
+.base-hint.ok { background: var(--ok-soft, #eefaf1); color: #2f7a48; }
+.base-hint.warn { background: var(--warn-soft, #fdf6e7); color: #8a6220; }
+.base-hint.info { background: var(--accent-soft, #eef3fe); color: #2f5490; }
+
+/* 任务卡上的谱系标记（← #12） */
+.job-card .meta .from-base {
+  padding: 1px 5px; border-radius: 4px;
+  background: var(--accent-soft, #eef3fe); color: #2f5490;
+  font-size: 10.5px; font-weight: 600;
+}
+
 input[type=text], input[type=number], input[type=password], select, textarea {
   width: 100%; height: 32px; padding: 0 9px;
   border: 1px solid var(--line-2); border-radius: var(--r-sm);

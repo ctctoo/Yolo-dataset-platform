@@ -47,6 +47,18 @@ def main() -> int:
         flush=True,
     )
     print(f"[worker] model={params['model']}", flush=True)
+    if params.get("base_job"):
+        print(
+            f"[worker] 初始权重来自已训练任务 #{params['base_job']} {params.get('base_job_name', '')}"
+            f"（mAP50-95={params.get('base_map')}, nc={params.get('base_nc')}）",
+            flush=True,
+        )
+    if params.get("class_mismatch"):
+        print(
+            "[worker] 注意：本数据集类别与初始模型不一致，分类头会被重建（骨干权重仍会迁移）；"
+            "若想最大程度复用，请让数据集的类别名与顺序与源模型一致",
+            flush=True,
+        )
     print(f"[worker] data={yaml_path}", flush=True)
 
     kwargs = {k: params[k] for k in settings.TRAIN_PARAM_KEYS if k in params}

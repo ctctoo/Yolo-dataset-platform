@@ -23,7 +23,8 @@ def list_jobs(dataset_id: int | None = None):
 
 @router.post("/jobs", status_code=201)
 def create_job(body: TrainRequest):
-    return train_service.create_job(body.dataset_id, body.name, body.params.model_dump())
+    return train_service.create_job(body.dataset_id, body.name, body.params.model_dump(),
+                                    auto_start=body.auto_start)
 
 
 @router.get("/jobs/{job_id}")

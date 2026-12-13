@@ -192,6 +192,36 @@ def main() -> int:
         names = zf.namelist()
     step("下载运行结果包", lambda: f"{len(names)} 个文件, 含 results.json={any(n.endswith('results.json') for n in names)}")
 
+    # 11d) 以刚训练好的模型为初始权重（继续训练）：只创建不启动，验证谱系与权重快照
+    bases = call("GET", f"/api/datasets/{ds_id}/train/bases")
+    step("初始权重清单", lambda: f"官方 {len(bases['official'])} / 本地 {len(bases['local'])} / 已训练 {len(bases['trained'])}")
+
+    base_item = next((x for x in bases["trained"] if x["job_id"] == job_id), None)
+    if not base_item:
+        failures.append("初始权重清单缺少刚训练的任务")
+        print("FAIL 初始权重清单缺少刚训练的任务")
+    else:
+        draft = call("POST", "/api/jobs", {
+            "dataset_id": ds_id,
+            "name": "smoke-continue",
+            "params": {"model": f"job:{job_id}", "epochs": 1, "imgsz": args.imgsz, "batch": args.batch},
+            "auto_start": False,
+        })
+        p = draft["params"]
+        snap = Path(p["model"])
+
+        def check_lineage():
+            if p.get("base_job") != job_id:
+                raise AssertionError(f"base_job 应为 {job_id}，实际 {p.get('base_job')}")
+            if not snap.is_file() or snap.stat().st_size < 1024:
+                raise AssertionError(f"初始权重快照缺失：{snap}")
+            if draft["status"] != "pending":
+                raise AssertionError(f"auto_start=False 应为 pending，实际 {draft['status']}")
+            return f"job#{draft['id']} base_job={p['base_job']} 快照 {snap.stat().st_size // 1024}KB 同源={not p.get('class_mismatch')}"
+
+        step("以已训练模型为起点", check_lineage)
+        call("DELETE", f"/api/jobs/{draft['id']}")
+
     # 12) 导出
     exp = call("POST", f"/api/datasets/{ds_id}/export", {"format": "yolo", "split": "all", "include_empty": True})
     path = Path("data/exports") / exp["filename"]

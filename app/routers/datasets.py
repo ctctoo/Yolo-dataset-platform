@@ -97,6 +97,16 @@ def import_directory(dataset_id: int, path: str, recursive: bool = True):
 
 
 # ------------------------------------------------------------------ 划分
+@router.get("/datasets/{dataset_id}/train/bases")
+def train_bases(dataset_id: int):
+    """可作为训练初始权重的模型：官方预训练 / 本地 weights / 平台已训练模型。"""
+    if not db.query_one("SELECT id FROM datasets WHERE id = ?", (dataset_id,)):
+        raise KeyError("数据集不存在")
+    from app.services import train_service
+
+    return train_service.list_train_bases(dataset_id)
+
+
 @router.get("/datasets/{dataset_id}/split")
 def get_split(dataset_id: int):
     return split_service._split_counts(dataset_id)

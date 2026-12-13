@@ -113,6 +113,7 @@ class TrainRequest(BaseModel):
     dataset_id: int
     name: str | None = Field(default=None, max_length=80)
     params: TrainParams = Field(default_factory=TrainParams)
+    auto_start: bool = Field(default=True, description="false 只创建待启动任务（用于预检/排期）")
 
 
 class ExportRequest(BaseModel):
