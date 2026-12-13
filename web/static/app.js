@@ -46,10 +46,11 @@ function esc(s) {
 
 /* ================================================================ 启动 */
 function parseHash() {
-  const m = /#ds=(\d+)(?:&view=(\w+))?(?:&job=(\d+))?(?:&tab=(\w+))?(?:&auto=(\d))?(?:&base=([\w:.%-]+))?/.exec(location.hash || '');
+  const m = /#ds=(\d+)(?:&view=(\w+))?(?:&job=(\d+))?(?:&tab=(\w+))?(?:&auto=(\d))?(?:&base=([\w:.%-]+))?(?:&status=(\w+))?/.exec(location.hash || '');
   return m ? {
     ds: Number(m[1]), view: m[2], job: m[3] ? Number(m[3]) : null, tab: m[4], auto: m[5] === '1',
     base: m[6] ? decodeURIComponent(m[6]) : null,
+    status: m[7] || null,
   } : null;
 }
 
@@ -74,6 +75,9 @@ async function boot() {
     if (target) {
       if (target.job) { S.jobId = target.job; S.jobDetailTab = target.tab || 'log'; }
       if (target.base) S.trainModel = target.base;   // 深链接：&base=job:4 预选初始权重
+      if (target.status && ['all', 'unlabeled', 'labeled'].includes(target.status)) {
+        S.imgList.filter.status = target.status;      // 深链接：&status=unlabeled 只看未标注
+      }
       S.autoRun = !!target.auto;
       if (target.view && TABS.some((t) => t.key === target.view)) {
         S.view = target.view;
@@ -1042,6 +1046,70 @@ function showImportReport(r) {
 }
 
 /* ================================================================ 标注 */
+const STATUS_TABS = [
+  ['all', '全部'],
+  ['unlabeled', '未标注'],
+  ['labeled', '已标注'],
+];
+
+function renderStatusSeg() {
+  const box = $('#status-seg');
+  if (!box) return;
+  const st = S.stats || {};
+  const total = st.image_count || 0;
+  const labeled = st.labeled_count || 0;
+  const counts = { all: total, unlabeled: Math.max(0, total - labeled), labeled };
+  clear(box);
+  STATUS_TABS.forEach(([key, label]) => {
+    box.append(h('button', {
+      class: `grow ${S.imgList.filter.status === key ? 'active' : ''}`,
+      onclick: () => setStatusFilter(key),
+      title: key === 'unlabeled' ? '还没有任何标注框的图片' : key === 'labeled' ? '至少有一个标注框的图片' : '',
+    }, [
+      h('span', { text: label }),
+      h('b', { class: 'seg-n', text: String(counts[key] ?? 0) }),
+    ]));
+  });
+}
+
+function setStatusFilter(key, silent = false) {
+  if (S.imgList.filter.status === key) return;
+  S.imgList.filter.status = key;
+  S.imgList.page = 1;
+  S.imgList.items = [];
+  renderStatusSeg();
+  loadImageList(true);
+  if (!silent) {
+    const label = (STATUS_TABS.find(([k]) => k === key) || [null, key])[1];
+    toast(`已切换到「${label}」`);
+  }
+}
+
+/** 跳到下一张未标注图：先在已加载列表里找，找不到再加载更多，仍没有就切到「未标注」筛选 */
+async function goNextUnlabeled() {
+  const curId = S.currentImage?.id;
+  const pick = () => S.imgList.items.find((i) => i.status === 'unlabeled' && i.id !== curId);
+  let target = pick();
+  while (!target && S.imgList.items.length < S.imgList.total) {
+    const before = S.imgList.items.length;
+    S.imgList.page += 1;
+    await loadImageList(false);
+    if (S.imgList.items.length === before) break;
+    target = pick();
+  }
+  if (target) return openImage(target.id);
+
+  if (S.imgList.filter.status !== 'unlabeled') {
+    S.imgList.filter.status = 'unlabeled';
+    S.imgList.page = 1;
+    renderStatusSeg();
+    await loadImageList(true);
+    const first = S.imgList.items.find((i) => i.status === 'unlabeled');
+    if (first) return openImage(first.id);
+  }
+  toast('已经没有未标注的图片了', 'ok');
+}
+
 function renderAnnotate(view) {
   const leftPane = h('div', { class: 'pane left' }, [
     h('div', { class: 'pane-head' }, [
@@ -1055,18 +1123,17 @@ function renderAnnotate(view) {
       ]),
     ]),
     h('div', { class: 'pane-head', style: { top: '38px' } }, [
+      h('div', { class: 'seg', id: 'status-seg', style: { width: '100%' } }),
       h('div', { class: 'row', style: { width: '100%', flexWrap: 'nowrap', gap: '6px' } }, [
-        selectInput({
-          options: [['all', '全部状态'], ['unlabeled', '未标注'], ['labeled', '已标注']],
-          value: S.imgList.filter.status,
-          onchange: (v) => { S.imgList.filter.status = v; S.imgList.page = 1; loadImageList(true); },
-          style: { height: '28px', flex: '1' },
-        }),
         selectInput({
           options: [['all', '全部划分'], ['unassigned', '未分配'], ['train', 'train'], ['val', 'val'], ['test', 'test']],
           value: S.imgList.filter.split,
           onchange: (v) => { S.imgList.filter.split = v; S.imgList.page = 1; loadImageList(true); },
           style: { height: '28px', flex: '1' },
+        }),
+        h('button', {
+          class: 'btn sm ghost', text: '下一张未标注', title: '快捷键 U',
+          onclick: () => goNextUnlabeled(),
         }),
       ]),
       h('input', {
@@ -1137,6 +1204,7 @@ function renderAnnotate(view) {
   });
   S.annotator.setClasses(S.classes);
   renderClassList();
+  renderStatusSeg();
 
   bindAnnotateKeys();
   loadImageList(true);
@@ -1197,21 +1265,36 @@ function renderThumbs() {
   if (!grid) return;
   clear(grid);
   if (!S.imgList.items.length) {
+    const f = S.imgList.filter;
+    const hint = f.status === 'unlabeled' ? '所有图片都标注完了'
+      : f.status === 'labeled' ? '还没有已标注的图片'
+      : '没有符合条件的图片';
     grid.append(h('div', { class: 'empty', style: { gridColumn: '1/-1' } }, [
-      h('div', { class: 'empty-icon', text: '▤' }),
-      h('div', { text: '没有符合条件的图片' }),
+      h('div', { class: 'empty-icon', text: f.status === 'unlabeled' ? '✓' : '▤' }),
+      h('b', { text: hint }),
+      h('div', { class: 'small muted', text: f.keyword ? `关键词「${f.keyword}」` : '' }),
+      (f.status !== 'all' || f.split !== 'all' || f.keyword)
+        ? h('button', { class: 'btn sm mt12', text: '查看全部图片', onclick: () => {
+            S.imgList.filter = { split: 'all', status: 'all', keyword: '' };
+            S.imgList.page = 1;
+            renderStatusSeg(); loadImageList(true);
+          } })
+        : null,
     ]));
     return;
   }
   S.imgList.items.forEach((it) => {
     const active = S.currentImage && S.currentImage.id === it.id;
+    const unlabeled = it.status !== 'labeled';
     grid.append(h('div', {
-      class: `thumb ${active ? 'active' : ''}`, title: it.filename,
+      class: `thumb ${active ? 'active' : ''} ${unlabeled ? 'unlabeled' : 'labeled'}`,
+      title: `${it.filename}｜${unlabeled ? '未标注' : `${it.box_count} 个框`}`,
       onclick: () => openImage(it.id),
     }, [
       h('img', { src: it.thumb_url, loading: 'lazy', alt: it.filename }),
-      it.box_count ? h('span', { class: 'dot', title: `${it.box_count} 个框` }) : null,
-      h('span', { class: 'tag', text: `${it.box_count}` }),
+      unlabeled
+        ? h('span', { class: 'tag empty', text: '未标注' })
+        : h('span', { class: 'tag', text: `${it.box_count}` }),
     ]));
   });
 }
@@ -1329,6 +1412,14 @@ async function saveAnnotations(showToast) {
     if (item) { item.status = img.status; item.box_count = img.annotations.length; }
     renderThumbs();
     renderBoxList(S.annotator.selected);
+    // 当前筛选与新状态不匹配时（如"未标注"里标完一张）：从列表移除并自动跳到下一张
+    const f = S.imgList.filter;
+    const mismatched = f.status !== 'all' && f.status !== img.status;
+    if (mismatched) {
+      S.imgList.items = S.imgList.items.filter((i) => i.id !== img.id);
+      S.imgList.total = Math.max(0, S.imgList.total - 1);
+      renderThumbs();
+    }
     // 标注进度联动（状态从未标注 → 已标注时 +1）
     if (before !== img.status && S.stats) {
       S.stats.labeled_count = Math.max(0, (S.stats.labeled_count || 0) + (img.status === 'labeled' ? 1 : -1));
@@ -1338,8 +1429,16 @@ async function saveAnnotations(showToast) {
       if (barEl) barEl.style.width = `${pct}%`;
       if (cntEl) cntEl.textContent = `${S.stats.labeled_count}/${S.stats.image_count}`;
       renderHeader();
+      renderStatusSeg();
     }
     if (showToast) toast(`已保存 ${boxes.length} 个标注框`, 'ok');
+    if (mismatched && S.imgList.filter.status === 'unlabeled') {
+      // 在「未标注」里标完：直接进入下一张，形成连续工作流
+      await goNextUnlabeled();
+    } else if (mismatched) {
+      // 在「已标注」里把框删空了：仅从当前列表移除，不打断当前图片
+      toast('该图已无标注框，已移出「已标注」列表');
+    }
     return true;
   } catch (e) {
     toast(e.message, 'err');
@@ -1365,6 +1464,7 @@ function bindAnnotateKeys() {
     if (e.key === 'Escape') { if (S.annotator) { S.annotator.selected = -1; S.annotator.draw(); renderBoxList(-1); } return; }
     if (e.key === 'ArrowLeft') { e.preventDefault(); navImage(-1); return; }
     if (e.key === 'ArrowRight') { e.preventDefault(); navImage(1); return; }
+    if (e.key.toLowerCase() === 'u') { e.preventDefault(); goNextUnlabeled(); return; }
     if (/^[1-9]$/.test(e.key)) {
       const c = S.classes[Number(e.key) - 1];
       if (c) { S.annotator.setActiveClass(c.id); renderClassList(); }
@@ -1384,6 +1484,7 @@ function keyHelpDialog() {
     ['撤销', 'Ctrl + Z'],
     ['保存', 'Ctrl + S'],
     ['上一张 / 下一张', '← / →'],
+    ['跳到下一张未标注', 'U（"未标注"里保存后会自动跳）'],
     ['画布缩放', '滚轮（以光标为锚点）'],
     ['平移画布', '空格 + 拖动 / 中键拖动'],
     ['取消选中', 'Esc'],
