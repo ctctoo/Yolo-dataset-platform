@@ -1,12 +1,77 @@
+<div align="center">
+
 # YOLO 数据集与训练平台
+
+**一个跑在本机的 YOLO 数据闭环工作台**：导入 → 标注 → 体检 → 训练 → 评估 → 推理 → 导出，不需要 Docker、不需要前端构建、不需要云服务。
 
 [![CI](https://github.com/ctctoo/Yolo-dataset-platform/actions/workflows/ci.yml/badge.svg)](https://github.com/ctctoo/Yolo-dataset-platform/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.1xx-009688?logo=fastapi&logoColor=white)
+![PyTorch](https://img.shields.io/badge/PyTorch-CUDA%20%7C%20CPU-ee4c2c?logo=pytorch&logoColor=white)
+![Ultralytics](https://img.shields.io/badge/Ultralytics-YOLOv5%20%7C%20v8%20%7C%20v11-0b23bf)
 
-从**数据导入 → 格式校验 → 在线标注 → 数据划分 → 训练 → 指标可视化 → 结果预览 → 导出**的一体化工作台。
-后端 FastAPI + SQLite，训练调用 ultralytics (YOLOv5/v8/v11)，前端零构建的原生 JS（含自研 Canvas 标注器）。
+[快速开始](#2-快速开始) · [操作手册](docs/USER_MANUAL.md) · [接口文档](#6-接口约定) · [界面预览](#14-界面预览)
+
+</div>
 
 ---
+
+## 为什么做这个
+
+标注工具只管标注，训练脚本只管训练，中间靠人搬文件——数据格式错、类别对不上、训练集里有未标注图、
+小数据集用默认参数训出来 mAP 是 0，这些坑每次都要重踩一遍。
+
+这个平台把整条链路收进一个进程：**标注即训练数据**（归一化坐标存库并双写 YOLO 标签），
+训练前自动物化 `data.yaml`，训练跑在独立子进程（可取消、不拖死接口），
+并在训练前用「数据体检」把注定训不好的数据拦下来。
+
+| 你会省掉的事 | 平台做法 |
+|--------------|----------|
+| 手动整理 `images/` `labels/` `data.yaml` | 库里改标注，训练前自动重建标准目录（硬链接，不复制图片） |
+| 训完才知道 val 是空的 / 有 30% 图没标 | 训练前体检，红线问题直接拦截，并给可执行动作 |
+| 换个划分比例就得重来一遍 | 复制数据集（硬链接零拷贝）做对照实验 |
+| 每次都要手敲训练命令和参数 | 参数表单 + 任务存档 + 指标曲线 + 一键重训 |
+| 训好的模型只会"预览一张图" | 批量跑数据集 / 上传图片 / 视频逐帧 / 结果打包；`predict.py` 可脱离 Web 部署 |
+
+## 界面一览
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/overview.png" alt="概览"><br><sub><b>概览</b>：上手流程按状态点亮，数据体检一屏看完</sub></td>
+<td width="50%"><img src="docs/screenshots/annotate.png" alt="在线标注"><br><sub><b>在线标注</b>：Canvas 画框 / 8 点缩放 / 快捷键 / 自动保存</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/train.png" alt="训练"><br><sub><b>训练</b>：参数分三段，可从已训练模型继续</sub></td>
+<td><img src="docs/screenshots/metrics.png" alt="指标"><br><sub><b>指标</b>：loss / mAP / P / R 曲线实时解析</sub></td>
+</tr>
+</table>
+
+> 完整图集见 [界面预览](#14-界面预览)，逐步操作见 **[操作手册](docs/USER_MANUAL.md)**。
+
+## 目录
+
+| 章节 | 内容 |
+|------|------|
+| [1. 能力矩阵](#1-能力矩阵) | 每个阶段做了什么、实现要点 |
+| [2. 快速开始](#2-快速开始) | 装依赖、开 GPU、取权重、启动、体验数据 |
+| [3. 项目结构](#3-项目结构) | 目录树与模块职责 |
+| [4. 数据存储设计](#4-数据存储设计) | 磁盘布局、数据库表 |
+| [5. 核心模块实现要点](#5-核心模块实现要点) | 导入校验 / 标注坐标 / 划分物化 / 训练监控 / 体检 / 数据集管理 |
+| [6. 接口约定](#6-接口约定) | REST API 与参数说明 |
+| [7. 前端交互](#7-前端交互) | 各页面交互与快捷键 |
+| [8. 运行训练好的模型](#8-运行训练好的模型) | CLI + 平台内推理 |
+| [9. 性能参考](#9-性能参考本机实测) | CPU vs GPU 实测数据 |
+| [10. 避坑指南](#10-避坑指南) | 真实踩过的坑 |
+| [11. 已知边界](#11-已知边界) | 不支持什么、为什么 |
+| [12. 持续集成](#12-持续集成github-actions) | CI 流水线 |
+| [13. License](#13-license) | MIT |
+| [14. 界面预览](#14-界面预览) | 全部截图 |
+
+> 只想用、不想看实现？直接读 **[操作手册](docs/USER_MANUAL.md)**（14 节，含快捷键、报错对照表、效率技巧）。
+
+---
+
 
 ## 1. 能力矩阵
 
@@ -116,6 +181,9 @@ yolo训练工作台/
 ├── tools/
 │   └── cleanup.py                # 清理孤儿任务/数据集目录与过期预览图（默认预览模式）
 ├── weights/                      # 预训练权重目录（*.pt 不入库，见 weights/README.md）
+├── docs/
+│   ├── USER_MANUAL.md            # 操作手册（面向使用者：流程 / 快捷键 / 报错对照）
+│   └── screenshots/              # README 与手册引用的界面截图
 └── data/                         # 运行期数据（可整体备份/迁移）
 ```
 
@@ -657,7 +725,9 @@ python tools/cleanup.py --keep 20 --apply   # 每个任务保留最近 20 张预
 只清理 `data/jobs/{id}`、`data/datasets/{id}`（DB 中已不存在的）与 `jobs/*/predictions/`，
 不会碰任何仍在使用的图片、标注与权重。
 
-## 12. 持续集成（GitHub Actions）`.github/workflows/ci.yml`，push / PR 到 `main` 或手动触发时执行两个 Job：
+## 12. 持续集成（GitHub Actions）
+
+`.github/workflows/ci.yml`：push / PR 到 `main` 或手动触发时执行两个 Job。
 
 | Job | 内容 | 耗时（参考） |
 |-----|------|--------------|
@@ -701,3 +771,20 @@ python tests/smoke_test.py --epochs 1 --imgsz 160 --batch 4
 **模型推理**：批量跑完直接看带框图、类别分布与逐图明细
 
 ![模型推理](docs/screenshots/run.png)
+
+**数据体检**：评分 + 问题清单 + 推荐训练参数，训练前就能发现问题
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/health-bad.png" alt="数据体检"><br><sub>问题数据：8 分，2 项严重 + 2 项建议，逐条可跳转</sub></td>
+<td width="50%"><img src="docs/screenshots/health-report.png" alt="体检报告"><br><sub>完整报告：推荐参数、尺寸分布、标注质量、类别占比</sub></td>
+</tr>
+</table>
+
+**数据集管理**：删除前先看影响面并输入名称确认，避免误删
+
+![删除确认](docs/screenshots/delete-dialog.png)
+
+---
+
+更多逐步操作（含快捷键表、报错对照表）见 **[操作手册](docs/USER_MANUAL.md)**。
